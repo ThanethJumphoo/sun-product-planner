@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { toast } from 'react-hot-toast';
 import { Edit, CheckCircle2, Ban, Copy, Users } from 'lucide-react';
 import { ActionMenu, ActionMenuItem } from '../../../../components/shared/ActionMenu';
 import { Role } from '../types';
@@ -49,7 +50,7 @@ export function RoleActionMenu({ role }: RoleActionMenuProps) {
       disabled: role.isSystemRole,
       onClick: (r) => {
         if (r.isSystemRole) {
-          alert('System roles cannot be deactivated.');
+          toast.error('System roles cannot be deactivated.');
           return;
         }
         if (confirm(`Are you sure you want to ${r.status === RoleStatus.ACTIVE ? 'deactivate' : 'activate'} this role?`)) {

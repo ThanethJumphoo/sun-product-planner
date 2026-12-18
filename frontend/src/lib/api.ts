@@ -33,6 +33,17 @@ export function getAccessToken() {
   return null;
 }
 
+export function setRefreshToken(_token: string | null) {
+  // Refresh tokens are managed via HttpOnly cookies; ensure any legacy localStorage token is cleared
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem('refreshToken');
+  }
+}
+
+export function getRefreshToken() {
+  return null;
+}
+
 // Request interceptor: attach Bearer token and adjust baseURL for dynamic host
 api.interceptors.request.use((config) => {
   if (typeof window !== 'undefined' && (!config.baseURL || config.baseURL === '/' || config.baseURL === 'http://localhost:3001')) {
@@ -78,6 +89,7 @@ api.interceptors.response.use(
 
     if (error.response?.status === 401 && !originalRequest._retry) {
       if (isRefreshing) {
+        originalRequest._retry = true;
         return new Promise((resolve, reject) => {
           failedQueue.push({ resolve, reject });
         }).then((token) => {
@@ -90,17 +102,31 @@ api.interceptors.response.use(
       isRefreshing = true;
 
       try {
-        const { data } = await api.post('/api/v1/auth/refresh');
+        const storedRefreshToken = getRefreshToken();
+        const { data } = await api.post(
+          '/api/v1/auth/refresh',
+          storedRefreshToken ? { refreshToken: storedRefreshToken } : undefined,
+        );
         setAccessToken(data.accessToken);
+        if (data.refreshToken) {
+          setRefreshToken(data.refreshToken);
+        }
         processQueue(null, data.accessToken);
         originalRequest.headers.Authorization = `Bearer ${data.accessToken}`;
         return api(originalRequest);
-      } catch (err) {
+      } catch (err: any) {
         processQueue(err, null);
-        setAccessToken(null);
-        // Redirect to login
-        if (typeof window !== 'undefined') {
-          window.location.href = '/sun-product-planner/login';
+        // Only invalidate session & redirect when the server explicitly rejects the refresh token
+        const refreshStatus = err?.response?.status;
+        if (refreshStatus === 401 || refreshStatus === 403) {
+          setAccessToken(null);
+          setRefreshToken(null);
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('auth-storage');
+            if (!window.location.pathname.endsWith('/login')) {
+              window.location.href = '/sun-product-planner/login';
+            }
+          }
         }
         return Promise.reject(err);
       } finally {

@@ -1,4 +1,5 @@
 import React from 'react';
+import { toast } from 'react-hot-toast';
 import { Drawer } from '../../../../components/shared/Drawer';
 import { useChickenYieldsUIStore } from '../stores/ui.store';
 import { ChickenYieldForm } from '../forms/ChickenYieldForm';
@@ -12,11 +13,12 @@ export function CreateChickenYieldDrawer() {
   const handleSubmit = (values: ChickenYieldFormValues) => {
     createChickenYield(values, {
       onSuccess: () => {
+        toast.success('Chicken yield created successfully');
         closeCreateDrawer();
       },
       onError: (error: any) => {
         const msg = error?.response?.data?.message || 'Failed to create yield record';
-        alert(msg); // Will be replaced by proper toast later
+        toast.error(msg);
       }
     });
   };

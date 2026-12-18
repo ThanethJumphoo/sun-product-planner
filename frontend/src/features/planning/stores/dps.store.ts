@@ -14,8 +14,13 @@ interface DpsState {
   activeSublot: string;
   sublotAllocations: Record<string, any[]>;
   sublotRmTransfers: Record<string, TransferRecord[]>;
-  
+  // Sublots whose allocations were edited locally but not saved yet.
+  // Server refetches must not overwrite these.
+  dirtySublots: Record<string, boolean>;
+
   // Actions
+  setSublotDirty: (sublot: string, dirty: boolean) => void;
+  clearDirtySublots: () => void;
   setCurrentDay: (date: Date) => void;
   setActiveSublot: (sublot: string) => void;
   setSublotAllocations: (sublot: string, allocations: any[]) => void;
@@ -30,6 +35,16 @@ export const useDpsStore = create<DpsState>((set) => ({
   activeSublot: '',
   sublotAllocations: {},
   sublotRmTransfers: {},
+  dirtySublots: {},
+
+  setSublotDirty: (sublot, dirty) =>
+    set((state) => {
+      const next = { ...state.dirtySublots };
+      if (dirty) next[sublot] = true;
+      else delete next[sublot];
+      return { dirtySublots: next };
+    }),
+  clearDirtySublots: () => set({ dirtySublots: {} }),
 
   setCurrentDay: (date) => set({ currentDay: date }),
   setActiveSublot: (sublot) => set({ activeSublot: sublot }),
@@ -53,6 +68,7 @@ export const useDpsStore = create<DpsState>((set) => ({
   clearState: () => set({
     activeSublot: '',
     sublotAllocations: {},
-    sublotRmTransfers: {}
+    sublotRmTransfers: {},
+    dirtySublots: {}
   })
 }));

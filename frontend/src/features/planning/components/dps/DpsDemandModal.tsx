@@ -14,6 +14,8 @@ interface DpsDemandModalProps {
   onConfirm: (selectedData: any[]) => void;
   onClear?: () => void;
   isSaving: boolean;
+  /** No DPS.EDIT permission: view only */
+  readOnly?: boolean;
   activeDemandTab: 'product' | 'coproduct' | 'byproduct';
   setActiveDemandTab: (tab: 'product' | 'coproduct' | 'byproduct') => void;
 }
@@ -28,6 +30,7 @@ export const DpsDemandModal: React.FC<DpsDemandModalProps> = ({
   onConfirm,
   onClear,
   isSaving,
+  readOnly = false,
   activeDemandTab,
   setActiveDemandTab
 }) => {
@@ -36,6 +39,7 @@ export const DpsDemandModal: React.FC<DpsDemandModalProps> = ({
 
   const [colDefs] = useState<ColDef[]>([
     { field: "soNumber", headerName: "SO Number", sortable: true, filter: true, width: 140 },
+    { field: "lineNumber", headerName: "Line", sortable: true, width: 80 },
     { field: "itemCode", headerName: "Item Code", sortable: true, filter: true, width: 120 },
     { field: "itemName", headerName: "Item Name", sortable: true, filter: true, flex: 1 },
     { 
@@ -166,7 +170,7 @@ export const DpsDemandModal: React.FC<DpsDemandModalProps> = ({
                 pagination={true}
                 paginationPageSize={20}
                 rowSelection={{ mode: "multiRow" }}
-                getRowId={(params: any) => params.data.id || `${params.data.soNumber}_${params.data.itemCode}`}
+                getRowId={(params: any) => params.data.id || `${params.data.soNumber}_${params.data.lineNumber || '-'}_${params.data.itemCode}`}
                 onGridReady={onGridReady}
                 onSelectionChanged={onSelectionChanged}
                 animateRows={true}
@@ -200,7 +204,7 @@ export const DpsDemandModal: React.FC<DpsDemandModalProps> = ({
             >
               Close
             </button>
-            <button 
+            {!readOnly && <button
               onClick={handleConfirm}
               disabled={isSaving || isFetchingDemands || selectedCount === 0}
               className="px-6 py-2 bg-primary text-white font-medium rounded-lg hover:bg-primary/90 shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
@@ -211,7 +215,7 @@ export const DpsDemandModal: React.FC<DpsDemandModalProps> = ({
                 <ShoppingCart size={18} />
               )}
               Create Demand {selectedCount > 0 && `(${selectedCount})`}
-            </button>
+            </button>}
           </div>
         </div>
       </div>

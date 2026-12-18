@@ -76,12 +76,14 @@ export class ChickenReceivingService {
     });
 
     const dates = formattedRecords.map((r) => r.receiveDate);
-    await prisma.monthlyChickenReceiving.deleteMany({
-      where: { receiveDate: { in: dates } },
-    });
+    return prisma.$transaction(async (tx) => {
+      await tx.monthlyChickenReceiving.deleteMany({
+        where: { receiveDate: { in: dates } },
+      });
 
-    return prisma.monthlyChickenReceiving.createMany({
-      data: formattedRecords,
+      return tx.monthlyChickenReceiving.createMany({
+        data: formattedRecords,
+      });
     });
   }
 

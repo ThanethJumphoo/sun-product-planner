@@ -8,6 +8,8 @@ import { Prisma } from '@prisma/client';
 import { format } from 'date-fns';
 import { ProductSpecService } from '../master-data/product-spec/product-spec.service';
 import prisma from '../../lib/prisma';
+import { normalizeRmSource, isExternalSource } from '../mps/utils/rmSource';
+import { activeLineWhere } from '../master-data/erp-sale-order/line-status';
 
 @Injectable()
 export class DemandPlanningService {
@@ -69,6 +71,8 @@ export class DemandPlanningService {
           notIn: ['CLOSED', 'CANCELLED'],
         },
       };
+      // Lines cancelled / deleted in Oracle are no demand any more
+      soLineWhere.AND = [activeLineWhere()];
     }
 
     const demandPlanWhere: any = { partName };
@@ -394,7 +398,9 @@ export class DemandPlanningService {
               : 0;
             if (itemShipTime < sTime) {
               // Prior month: only include if unfulfilled (backlog)
-              return item.status !== 'COMPLETED' && (item.remainingQty ?? 0) > 0;
+              return (
+                item.status !== 'COMPLETED' && (item.remainingQty ?? 0) > 0
+              );
             }
             return true;
           })
@@ -443,11 +449,161 @@ export class DemandPlanningService {
     }
   }
 
-  async clearDemandPlans(partName: string) {
-    const result = await prisma.demandPlanLine.deleteMany({
-      where: { partName },
-    });
+  /**
+   * Remove the saved demand of a part. With startDate/endDate only the lines shipping in that
+   * window are removed (the MPS modal clears the month on screen, not every month).
+   */
+  async clearDemandPlans(
+    partName: string,
+    startDate?: string,
+    endDate?: string,
+  ) {
+    const where: Prisma.DemandPlanLineWhereInput = { partName };
+    if (startDate || endDate) {
+      if (!startDate || !endDate) {
+        throw new BadRequestException('ต้องระบุทั้ง startDate และ endDate');
+      }
+      where.shipDate = {
+        gte: DemandPlanningService.utcDay(startDate),
+        lte: DemandPlanningService.utcDay(endDate),
+      };
+    }
+    const result = await prisma.demandPlanLine.deleteMany({ where });
     return { success: true, count: result.count };
+  }
+
+  /** Date of a value at 00:00 UTC (ship dates are stored as dates) */
+  private static utcDay(d: unknown): Date {
+    const date = d instanceof Date ? new Date(d) : new Date(String(d));
+    if (isNaN(date.getTime())) {
+      throw new BadRequestException(`วันที่ไม่ถูกต้อง: ${String(d)}`);
+    }
+    date.setUTCHours(0, 0, 0, 0);
+    return date;
+  }
+
+  /**
+   * Selection from the MPS Demand modal: save (insert or replace) the selected lines and
+   * remove the lines the user deselected. Lines that were not on screen are never touched
+   * (unlike saveDemandPlans, which replaces a whole date range).
+   */
+  async saveDemandSelection(
+    partName: string,
+    body: {
+      lines?: Array<{
+        soNumber: string;
+        lineNumber?: string;
+        itemCode: string;
+        shipDate: unknown;
+        priority?: number;
+        planQty?: unknown;
+      }>;
+      removed?: Array<{
+        soNumber: string;
+        lineNumber?: string;
+        itemCode: string;
+        shipDate: unknown;
+      }>;
+    },
+  ) {
+    const lines = Array.isArray(body?.lines) ? body.lines : [];
+    const removed = Array.isArray(body?.removed) ? body.removed : [];
+    const keyOf = (l: {
+      soNumber: string;
+      lineNumber?: string;
+      itemCode: string;
+      shipDate: unknown;
+    }) => {
+      if (!l?.soNumber || !l?.itemCode || !l?.shipDate) {
+        throw new BadRequestException(
+          'ทุกรายการต้องมี soNumber, itemCode และ shipDate',
+        );
+      }
+      return {
+        soNumber: String(l.soNumber),
+        lineNumber: String(l.lineNumber ?? '-').trim() || '-',
+        itemCode: String(l.itemCode),
+        shipDate: DemandPlanningService.utcDay(l.shipDate),
+      };
+    };
+    const id = (k: ReturnType<typeof keyOf>) =>
+      `${k.soNumber}|${k.lineNumber}|${k.itemCode}|${k.shipDate.toISOString()}`;
+
+    const toSave = new Map<
+      string,
+      ReturnType<typeof keyOf> & { priority: number; planQty: number | null }
+    >();
+    lines.forEach((l, index) => {
+      const k = keyOf(l);
+      let planQty: number | null = null;
+      if (l.planQty !== null && l.planQty !== undefined && l.planQty !== '') {
+        const parsed =
+          typeof l.planQty === 'number'
+            ? l.planQty
+            : typeof l.planQty === 'string'
+              ? parseFloat(l.planQty.replace(/,/g, ''))
+              : NaN;
+        if (isNaN(parsed) || parsed <= 0) {
+          throw new BadRequestException(
+            `Target Qty ของ ${k.soNumber} / ${k.itemCode} ต้องมากกว่า 0`,
+          );
+        }
+        planQty = parsed;
+      }
+      toSave.set(id(k), {
+        ...k,
+        priority:
+          typeof l.priority === 'number' && !isNaN(l.priority)
+            ? l.priority
+            : index + 1,
+        planQty,
+      });
+    });
+    const toRemove = removed.map(keyOf).filter((k) => !toSave.has(id(k)));
+    const touched = [...toSave.values(), ...toRemove];
+    if (touched.length === 0) return { success: true, saved: 0, removed: 0 };
+
+    return prisma.$transaction(
+      async (tx) => {
+        const deleteKeys = async (keys: Array<ReturnType<typeof keyOf>>) => {
+          let count = 0;
+          for (let i = 0; i < keys.length; i += 200) {
+            const res = await tx.demandPlanLine.deleteMany({
+              where: {
+                partName,
+                OR: keys.slice(i, i + 200).map((k) => ({
+                  soNumber: k.soNumber,
+                  lineNumber: k.lineNumber,
+                  itemCode: k.itemCode,
+                  shipDate: k.shipDate,
+                })),
+              },
+            });
+            count += res.count;
+          }
+          return count;
+        };
+        const removedCount = await deleteKeys(toRemove);
+        const data = [...toSave.values()];
+        await deleteKeys(data); // replace = delete + insert (same unique key)
+        for (let i = 0; i < data.length; i += 500) {
+          await tx.demandPlanLine.createMany({
+            data: data.slice(i, i + 500).map((l) => ({
+              partName,
+              soNumber: l.soNumber,
+              lineNumber: l.lineNumber,
+              itemCode: l.itemCode,
+              shipDate: l.shipDate,
+              priority: l.priority,
+              planQty:
+                l.planQty !== null ? new Prisma.Decimal(l.planQty) : null,
+            })),
+          });
+        }
+        return { success: true, saved: data.length, removed: removedCount };
+      },
+      { timeout: 60000, maxWait: 10000 },
+    );
   }
 
   async createManualOrder(
@@ -1096,9 +1252,32 @@ export class DemandPlanningService {
       itemCode: string;
       plannedQty: number;
       allocatedRmSize?: string | null;
+      rmSource?: string | null;
       splitIndex?: number;
     }[],
   ) {
+    // External RM may only be used by items with "Allow External RM" in Product Spec
+    const externalItemCodes = Array.from(
+      new Set(
+        payload
+          .filter((l) => l.rmSource != null && isExternalSource(l.rmSource))
+          .map((l) => l.itemCode),
+      ),
+    );
+    if (externalItemCodes.length > 0) {
+      const allowed = await prisma.productSpec.findMany({
+        where: { erpItemCode: { in: externalItemCodes }, isExternalRm: true },
+        select: { erpItemCode: true },
+      });
+      const allowedSet = new Set(allowed.map((a) => a.erpItemCode));
+      const notAllowed = externalItemCodes.filter((c) => !allowedSet.has(c));
+      if (notAllowed.length > 0) {
+        throw new BadRequestException(
+          `สินค้า ${notAllowed.join(', ')} ไม่ได้เปิด "Allow External RM" ใน Product Spec จึงใช้ External RM ไม่ได้`,
+        );
+      }
+    }
+
     // For saving, we process the payload.
     // Usually, the payload contains the plan for a SPECIFIC planDate.
     // If we just upsert, we can do it directly.
@@ -1141,7 +1320,10 @@ export class DemandPlanningService {
         if (
           existing?.isLocked &&
           (Number(existing.plannedQty) !== Number(line.plannedQty) ||
-            existing.allocatedRmSize !== (line.allocatedRmSize || null))
+            existing.allocatedRmSize !== (line.allocatedRmSize || null) ||
+            (line.rmSource != null &&
+              normalizeRmSource(existing.rmSource) !==
+                normalizeRmSource(line.rmSource)))
         ) {
           throw new BadRequestException(
             `รายการ SO ${line.soNumber} (${line.itemCode}) ถูกล็อกไว้ ไม่สามารถแก้ไขได้`,
@@ -1165,6 +1347,10 @@ export class DemandPlanningService {
           update: {
             plannedQty: line.plannedQty,
             allocatedRmSize: line.allocatedRmSize || null,
+            // Keep the stored RM type when the caller does not send one
+            ...(line.rmSource != null
+              ? { rmSource: normalizeRmSource(line.rmSource) }
+              : {}),
           } as any,
           create: {
             partName,
@@ -1175,6 +1361,7 @@ export class DemandPlanningService {
             splitIndex: line.splitIndex || 0,
             plannedQty: line.plannedQty,
             allocatedRmSize: line.allocatedRmSize || null,
+            rmSource: normalizeRmSource(line.rmSource),
           } as any,
         });
       });
@@ -1188,6 +1375,50 @@ export class DemandPlanningService {
           isLocked: false,
         },
       });
+
+      // External RM used by the plans of a day must fit in that day's External RM Supply
+      const extDates = Array.from(
+        new Set(
+          payload
+            .filter((l) => l.rmSource != null && isExternalSource(l.rmSource))
+            .map((l) => l.planDate.split('T')[0]),
+        ),
+      );
+      for (const dateStr of extDates) {
+        const planDate = new Date(dateStr);
+        const [extPlans, extSupply] = await Promise.all([
+          tx.mpsProductionTransaction.findMany({
+            where: { partName, planDate, rmSource: 'EXTERNAL' },
+            select: { itemCode: true, plannedQty: true },
+          }),
+          tx.externalRmSupply.aggregate({
+            where: { partName, date: planDate },
+            _sum: { quantityKg: true },
+          }),
+        ]);
+        const specs = await tx.productSpec.findMany({
+          where: {
+            erpItemCode: {
+              in: Array.from(new Set(extPlans.map((p) => p.itemCode))),
+            },
+          },
+          select: { erpItemCode: true, yieldPercent: true, itemCategory: true },
+        });
+        const specMap = new Map(specs.map((sp) => [sp.erpItemCode, sp]));
+        const requiredKg = extPlans.reduce((sum, p) => {
+          const sp = specMap.get(p.itemCode);
+          if (sp?.itemCategory && sp.itemCategory !== 'product') return sum;
+          const yieldPercent = Number(sp?.yieldPercent) || 100;
+          return sum + Number(p.plannedQty) / (yieldPercent / 100);
+        }, 0);
+        const availableKg = Number(extSupply._sum.quantityKg || 0);
+        if (requiredKg > availableKg + 0.5) {
+          throw new BadRequestException(
+            `วันที่ ${dateStr} ใช้ External RM ${requiredKg.toLocaleString(undefined, { maximumFractionDigits: 2 })} kg ` +
+              `เกินกว่า External RM Supply ที่มี ${availableKg.toLocaleString(undefined, { maximumFractionDigits: 2 })} kg`,
+          );
+        }
+      }
 
       return { success: true };
     });

@@ -3,11 +3,15 @@ import { ShoppingCart } from 'lucide-react';
 
 interface DpsGlobalOrdersProps {
   globalOrders: any[];
-  getOrderProducedQty: (soNumber: string, itemCode: string) => number;
+  getOrderProducedQty: (soNumber: string, itemCode: string, lineNumber?: string) => number;
   openDemandModal: () => void;
 }
 
 export const DpsGlobalOrders: React.FC<DpsGlobalOrdersProps> = ({ globalOrders, getOrderProducedQty, openDemandModal }) => {
+  // Orders not fully covered by sublot allocations (RM / I-Cut shortage or not allocated yet)
+  const openOrders = globalOrders.filter((o: any) =>
+    Number(o.plannedQty) - getOrderProducedQty(o.soNumber, o.itemCode, o.lineNumber) > 0.01
+  );
   return (
     <div className="p-4 border-b border-slate-200 shrink-0">
       <div className="flex flex-col gap-3">
@@ -17,6 +21,11 @@ export const DpsGlobalOrders: React.FC<DpsGlobalOrdersProps> = ({ globalOrders, 
             {globalOrders.length > 0 && (
               <span className="text-sm text-slate-500 font-medium bg-slate-100 px-3 py-1 rounded-full">
                 {globalOrders.length} items
+              </span>
+            )}
+            {openOrders.length > 0 && (
+              <span className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
+                ยังจัดสรรไม่ครบ {openOrders.length} รายการ
               </span>
             )}
           </div>
@@ -41,6 +50,7 @@ export const DpsGlobalOrders: React.FC<DpsGlobalOrdersProps> = ({ globalOrders, 
                   <th className="py-2 px-4 font-semibold">Type</th>
                   <th className="py-2 px-4 font-semibold">Location</th>
                   <th className="py-2 px-4 font-semibold">SO Number</th>
+                  <th className="py-2 px-4 font-semibold">Line</th>
                   <th className="py-2 px-4 font-semibold">Item Code</th>
                   <th className="py-2 px-4 font-semibold">Item Name</th>
                   <th className="py-2 px-4 font-semibold text-right">Planned Qty</th>
@@ -50,7 +60,7 @@ export const DpsGlobalOrders: React.FC<DpsGlobalOrdersProps> = ({ globalOrders, 
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {globalOrders.map((order: any) => {
-                  const producedQty = getOrderProducedQty(order.soNumber, order.itemCode);
+                  const producedQty = getOrderProducedQty(order.soNumber, order.itemCode, order.lineNumber);
                   const remainingQty = Math.max(0, Number(order.plannedQty) - producedQty);
                   const isComplete = remainingQty <= 0;
                   
@@ -68,6 +78,7 @@ export const DpsGlobalOrders: React.FC<DpsGlobalOrdersProps> = ({ globalOrders, 
                         )}
                       </td>
                       <td className="py-2 px-4 font-medium text-slate-900">{order.soNumber}</td>
+                      <td className="py-2 px-4 text-slate-500">{order.lineNumber || '-'}</td>
                       <td className="py-2 px-4 text-slate-600">{order.itemCode}</td>
                       <td className="py-2 px-4 text-slate-600 truncate max-w-xs">{order.itemName}</td>
                       <td className="py-2 px-4 font-medium text-slate-800 text-right">{Number(order.plannedQty).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>

@@ -5,6 +5,7 @@ import { format, startOfWeek, addDays, startOfMonth, endOfMonth, isSameMonth, is
 import { ChevronLeft, ChevronRight, ChevronDown, X, Calendar as CalendarIcon, ClipboardList, Info, Package, Save, ShoppingCart, Search, Trash2, Wand2, CheckCircle2, XCircle, AlertTriangle, AlertCircle, TrendingDown, TrendingUp, Filter, Check, Lock, Unlock } from "lucide-react";
 import api from '@/lib/api';
 import { toast } from 'react-hot-toast';
+import { handleApiError } from '@/utils/api-error';
 import { AgGridReact } from 'ag-grid-react';
 import { ColDef, themeAlpine } from 'ag-grid-community';
 import SupplySummaryPanel from './components/SupplySummaryPanel';
@@ -380,6 +381,36 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         width: 140
       },
       {
+        field: "rmSource",
+        headerName: "RM Type",
+        editable: (params: any) => {
+          if (!params.data) return false;
+          if (isDayLocked || params.data.isLocked) return false;
+          const spec = specs[params.data.itemCode];
+          // Only items with "Allow External RM" in Product Spec can switch to External
+          return spec?.itemCategory === 'product' && spec?.isExternalRm === true;
+        },
+        cellEditor: 'agSelectCellEditor',
+        cellEditorParams: { values: ['INTERNAL', 'EXTERNAL'] },
+        valueGetter: (p: any) => (p.data?.rmSource === 'EXTERNAL' ? 'EXTERNAL' : 'INTERNAL'),
+        valueSetter: (p: any) => {
+          p.data.rmSource = p.newValue === 'EXTERNAL' ? 'EXTERNAL' : 'INTERNAL';
+          return true;
+        },
+        cellRenderer: (p: any) => {
+          if (p.data) {
+            const spec = specs[p.data.itemCode];
+            if (spec && spec.itemCategory !== 'product') return <span className="text-slate-400">-</span>;
+          }
+          return p.value === 'EXTERNAL' ? (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-50 text-violet-700 border border-violet-200">External</span>
+          ) : (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-50 text-slate-600 border border-slate-200">Internal</span>
+          );
+        },
+        width: 120,
+      },
+      {
         field: "allocatedRmSize",
         headerName: "RM Size",
         editable: (params: any) => {
@@ -548,6 +579,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         itemCode: row.itemCode,
         plannedQty: Number(row.plannedQty) || 0,
         allocatedRmSize: row.allocatedRmSize || null,
+        rmSource: row.rmSource === 'EXTERNAL' ? 'EXTERNAL' : 'INTERNAL',
         splitIndex: index
       }));
       await api.post(`/api/v1/demand-planning/${encodeURIComponent(partName)}/daily-plans`, payload);
@@ -556,7 +588,9 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
       fetchDailyPlans();
       fetchCalendarData();
     } catch (error) {
-      toast.error("Failed to update plan");
+      toast.error(handleApiError(error).message || "Failed to update plan", { duration: 6000 });
+      // Revert the edited cell to what is saved
+      fetchDailyPlans();
     } finally {
       setIsSaving(false);
     }
@@ -581,7 +615,8 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
           ...rowData,
           id: Math.random().toString(), // temporary ID
           plannedQty: 0,
-          allocatedRmSize: null
+          allocatedRmSize: null,
+          rmSource: 'INTERNAL'
         });
       }
       return newPlans;
@@ -633,55 +668,82 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
   };
 
   const handleCreateDemand = async () => {
-    const selectedItems = demandData.filter(p => p.isSelected);
-    if (selectedItems.length === 0) {
+    const gridSelected = demandGridRef.current?.api
+      ?.getSelectedNodes()
+      ?.map((node: any) => node.data)
+      .filter(Boolean);
+    const selectedItems =
+      gridSelected !== undefined
+        ? gridSelected
+        : demandData.filter(p => p.isSelected);
+    // Lines that were saved before but are no longer selected: remove them from the demand
+    const selectedIds = new Set(selectedItems.map((item: any) => item.uniqueRowId));
+    const removedItems = demandData.filter(p => p.savedSelected && !selectedIds.has(p.uniqueRowId));
+    if (selectedItems.length === 0 && removedItems.length === 0) {
       toast.error("กรุณาเลือกรายการ Demand อย่างน้อย 1 รายการ");
+      return;
+    }
+    const removedWithPlan = removedItems.filter(p => Number(p.totalPlanned || 0) > 0);
+    if (removedWithPlan.length > 0 && !confirm(
+      `รายการที่เอาออก ${removedWithPlan.length} รายการมีแผนผลิตใน MPS แล้ว ` +
+      `(${removedWithPlan.slice(0, 5).map(p => `${p.soNumber}/${p.itemCode}`).join(', ')}${removedWithPlan.length > 5 ? ', …' : ''})\n` +
+      `แผนผลิตเดิมจะไม่ถูกลบ ต้องการเอาออกจาก Demand ต่อหรือไม่?`
+    )) {
       return;
     }
 
     setIsCreatingDemand(true);
     try {
-      const payload = selectedItems.map(item => ({
+      const toKey = (item: any) => ({
         soNumber: item.soNumber,
         lineNumber: item.lineNumber,
         itemCode: item.itemCode,
         shipDate: item.shipDate,
-        priority: item.priority,
-        planQty: item.planQty,
-      }));
+      });
+      const res = await api.post(`/api/v1/demand-planning/${encodeURIComponent(partName)}/sales-orders/selection`, {
+        lines: selectedItems.map((item: any) => ({ ...toKey(item), priority: item.priority, planQty: item.planQty })),
+        removed: removedItems.map(toKey),
+      });
 
-      await api.post(`/api/v1/demand-planning/${encodeURIComponent(partName)}/sales-orders`, payload);
-
-      toast.success("Demand created successfully");
+      const saved = res.data?.saved ?? selectedItems.length;
+      const removed = res.data?.removed ?? 0;
+      toast.success(`บันทึก Demand ${saved} รายการ${removed > 0 ? ` · เอาออก ${removed} รายการ` : ''}`);
       setIsDemandModalOpen(false);
       fetchPlannedDemands();
-    } catch (error) {
-      toast.error("Failed to create demand");
+    } catch (error: any) {
+      toast.error(error?.response?.data?.message || "Failed to save demand");
     } finally {
       setIsCreatingDemand(false);
     }
   };
 
   const handleClearDemand = async () => {
-    if (!confirm(`คุณแน่ใจหรือไม่ว่าต้องการล้าง Demand ทั้งหมดของ ${partName}?`)) {
+    const monthLabel = format(currentMonth, 'MM/yyyy');
+    if (!confirm(`ล้าง Demand ของ ${partName} ที่ Ship Date อยู่ในเดือน ${monthLabel}?\n(เดือนอื่นไม่ถูกลบ และแผนผลิตใน MPS ไม่ถูกลบ)`)) {
       return;
     }
 
     setIsClearingDemand(true);
     const toastId = toast.loading('Clearing demand...');
     try {
-      await api.delete(`/api/v1/demand-planning/${encodeURIComponent(partName)}/sales-orders`);
+      const res = await api.delete(`/api/v1/demand-planning/${encodeURIComponent(partName)}/sales-orders`, {
+        params: {
+          startDate: format(startOfMonth(currentMonth), 'yyyy-MM-dd'),
+          endDate: format(endOfMonth(currentMonth), 'yyyy-MM-dd'),
+        },
+      });
+      const monthStart = startOfMonth(currentMonth).getTime();
+      const monthEnd = endOfMonth(currentMonth).getTime();
+      const inMonth = (item: any) => {
+        const t = item.shipDate ? new Date(item.shipDate).getTime() : NaN;
+        return t >= monthStart && t <= monthEnd;
+      };
 
-      // Deselect all nodes in grid
-      if (demandGridRef.current?.api) {
-        demandGridRef.current.api.deselectAll();
-      }
-
-      // Update local state demandData so isSelected is false
-      setDemandData(prev => prev.map(item => ({ ...item, isSelected: false })));
+      // Deselect the rows of this month only (backlog of earlier months stays)
+      setDemandData(prev => prev.map(item => inMonth(item) ? { ...item, isSelected: false, savedSelected: false } : item));
 
       toast.dismiss(toastId);
-      toast.success("Demand cleared successfully");
+      toast.success(`ล้าง Demand เดือน ${monthLabel} แล้ว ${res.data?.count ?? 0} รายการ`);
 
       // Refresh planned demands on the main screen (sidebar Demand tab)
       await fetchPlannedDemands();
@@ -730,13 +792,41 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
     }
   };
 
+  // Target Qty edited in the Demand modal: validate, recompute remaining/status, select the row
+  const onDemandCellValueChanged = (e: any) => {
+    if (e.colDef?.field !== 'planQty' || !e.data) return;
+    const value = Number(e.newValue);
+    if (e.newValue === null || e.newValue === '' || !Number.isFinite(value) || value <= 0) {
+      e.data.planQty = e.oldValue;
+      toast.error('Target Qty ต้องมากกว่า 0');
+    } else {
+      e.data.planQty = Number(value.toFixed(2));
+      const planned = Number(e.data.totalPlanned || 0);
+      e.data.remainingQty = Math.max(0, Number((e.data.planQty - planned).toFixed(2)));
+      e.data.status = planned >= e.data.planQty ? 'COMPLETED' : planned > 0 ? 'PARTIAL' : 'UNPLANNED';
+      if (!e.node.isSelected()) e.node.setSelected(true);
+    }
+    e.api.refreshCells({ rowNodes: [e.node], force: true });
+  };
+
   const onRowDataUpdated = (params: any) => {
     setTimeout(() => {
+      const toSelect: any[] = [];
+      const toDeselect: any[] = [];
       params.api.forEachNode((node: any) => {
-        if (node.data && node.data.isSelected) {
-          node.setSelected(true, false, true);
+        if (!node.data) return;
+        if (node.data.isSelected && !node.isSelected()) {
+          toSelect.push(node);
+        } else if (!node.data.isSelected && node.isSelected()) {
+          toDeselect.push(node);
         }
       });
+      if (toSelect.length > 0) {
+        params.api.setNodesSelected({ nodes: toSelect, newValue: true });
+      }
+      if (toDeselect.length > 0) {
+        params.api.setNodesSelected({ nodes: toDeselect, newValue: false });
+      }
     }, 0);
   };
 
@@ -777,19 +867,44 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
       width: 120,
       cellRenderer: (p: any) => {
         if (p.value === 'COMPLETED') {
-          return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">ผลิตครบแล้ว</span>';
+          return (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+              ผลิตครบแล้ว
+            </span>
+          );
         }
         if (p.value === 'PARTIAL') {
-          return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">เหลือบางส่วน</span>';
+          return (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+              เหลือบางส่วน
+            </span>
+          );
         }
-        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-200">ยังไม่วางแผน</span>';
+        return (
+          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+            ยังไม่วางแผน
+          </span>
+        );
       }
     },
     { field: "shipDate", headerName: "Ship Date", sortable: true, filter: true, width: 110, valueFormatter: (p) => p.value ? format(new Date(p.value), 'dd/MM/yyyy') : '-' },
     { field: "productType", headerName: "Product Type", sortable: true, filter: true, width: 120 },
     { field: "itemCode", headerName: "Item Code", sortable: true, filter: true, width: 120 },
     { field: "itemDesc", headerName: "Item Name", sortable: true, filter: true, flex: 1 },
-    { field: "planQty", headerName: "Target Qty", sortable: true, width: 110, type: 'numericColumn', valueFormatter: p => p.value?.toLocaleString() },
+    {
+      field: "planQty",
+      headerName: "Target Qty ✎",
+      headerTooltip: "ดับเบิลคลิกเพื่อแก้จำนวนที่จะผลิต (ค่าเริ่มต้น = จำนวนใน SO)",
+      sortable: true,
+      width: 120,
+      type: 'numericColumn',
+      editable: true,
+      cellEditor: 'agNumberCellEditor',
+      cellEditorParams: { min: 0, precision: 2 },
+      cellClass: 'bg-amber-50/60 cursor-text',
+      valueFormatter: p => p.value?.toLocaleString(),
+      tooltipValueGetter: (p: any) => p.data && Number(p.value) !== Number(p.data.qty) ? `SO: ${Number(p.data.qty).toLocaleString()}` : undefined,
+    },
     { field: "totalPlanned", headerName: "Planned", sortable: true, width: 100, type: 'numericColumn', valueFormatter: p => (p.value || 0).toLocaleString() },
     { field: "remainingQty", headerName: "Remaining", sortable: true, width: 110, type: 'numericColumn', valueFormatter: p => (p.value ?? p.data?.planQty ?? 0).toLocaleString() },
     { field: "soNumber", headerName: "SO Number", sortable: true, filter: true, width: 140 },
@@ -797,6 +912,8 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
 
   // Calculate Supply State
   const [calculatedSupply, setCalculatedSupply] = useState<Record<string, number>>({});
+  // External RM Supply per day (kept separate from Internal/chicken supply above)
+  const [externalSupply, setExternalSupply] = useState<Record<string, { total: number; items: any[] }>>({});
   const [isCalculating, setIsCalculating] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -815,7 +932,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
       const startDate = format(startOfWeek(monthStart), 'yyyy-MM-dd');
       const endDate = format(endOfWeek(monthEnd), 'yyyy-MM-dd');
 
-      const [supplyRes, plansRes, locksRes] = await Promise.all([
+      const [supplyRes, plansRes, locksRes, extRes] = await Promise.all([
         api.get(`/api/v1/mps/${encodeURIComponent(partName)}/supply`, {
           params: { startDate, endDate }
         }),
@@ -824,12 +941,16 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         }),
         api.get(`/api/v1/mps/${encodeURIComponent(partName)}/locks`, {
           params: { startDate, endDate }
-        }).catch(() => ({ data: { lockedDates: [], transactionLockCountByDate: {} } }))
+        }).catch(() => ({ data: { lockedDates: [], transactionLockCountByDate: {} } })),
+        api.get(`/api/v1/mps/${encodeURIComponent(partName)}/external-supply`, {
+          params: { startDate, endDate }
+        }).catch(() => ({ data: {} }))
       ]);
 
       if (supplyRes.data) {
         setCalculatedSupply(supplyRes.data);
       }
+      setExternalSupply(extRes?.data || {});
       if (locksRes?.data) {
         setLockedDateStrings(new Set(locksRes.data.lockedDates || []));
         setTransactionLockCounts(locksRes.data.transactionLockCountByDate || {});
@@ -929,6 +1050,18 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         nodes.find((n: any) => n.nodeTypeId === partTypeId && n.name?.toLowerCase().includes(partName.toLowerCase())) ||
         nodes.find((n: any) => n.nodeTypeId === partTypeId);
 
+      if (!mainNode && partNode) {
+        // Sub-board child parts (e.g. BL under BIL) have no Chicken MAIN node and derive supply from parent part via Toridas
+        const syncRes = await api.post(`/api/v1/mps/${encodeURIComponent(partName)}/sync-from-parent`, {
+          currentMonth: format(currentMonth, 'yyyy-MM-dd')
+        });
+        const syncData = syncRes.data?.data || syncRes.data;
+        toast.success(`คำนวณและซิงค์ Supply ของ ${partName} จาก ${syncData.parentPartName} สำเร็จ ${syncData.daysSynced} วัน!`);
+        setIsSupplyModalOpen(false);
+        await fetchCalendarData();
+        return;
+      }
+
       if (!mainNode || !partNode) {
         toast.error(`Required nodes (MAIN/PART) not found in the flow board.`);
         return;
@@ -979,9 +1112,10 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         toast.error("No valid supply weight found to calculate. (Hint: Ensure Chicken Receiving data exists)");
       }
 
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to create supply:", error);
-      toast.error('Failed to calculate supply from Production Flow');
+      const errMsg = error?.response?.data?.message || error?.message || 'Failed to calculate supply from Production Flow';
+      toast.error(errMsg);
     } finally {
       setIsCalculating(false);
     }
@@ -1097,16 +1231,19 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         ...product.map((p: any, idx: number) => ({
           ...p,
           uniqueRowId: `product_${p.id || `${p.soNumber}_${p.lineNumber}_${p.itemCode}_${p.shipDate}`}_${idx}`,
+          savedSelected: !!p.isSelected,
           category: 'product'
         })),
         ...coproduct.map((p: any, idx: number) => ({
           ...p,
           uniqueRowId: `coproduct_${p.id || `${p.soNumber}_${p.lineNumber}_${p.itemCode}_${p.shipDate}`}_${idx}`,
+          savedSelected: !!p.isSelected,
           category: 'coproduct'
         })),
         ...byproduct.map((p: any, idx: number) => ({
           ...p,
           uniqueRowId: `byproduct_${p.id || `${p.soNumber}_${p.lineNumber}_${p.itemCode}_${p.shipDate}`}_${idx}`,
+          savedSelected: !!p.isSelected,
           category: 'byproduct'
         }))
       ];
@@ -1230,7 +1367,11 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
   const dailyBalanceMap = useMemo(() => {
     const map = new Map<string, {
       supply: number;
+      internalSupply: number;
+      externalSupply: number;
       requiredRM: number;
+      requiredInternalRM: number;
+      requiredExternalRM: number;
       balance: number;
       status: 'shortage' | 'surplus' | 'balanced' | 'unplanned' | 'no_supply_alert' | 'none';
       planCount: number;
@@ -1245,10 +1386,13 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
     while (day <= endDate) {
       const dateKey = format(day, 'yyyy-MM-dd');
       const isCurMonth = isSameMonth(day, monthStart);
-      const supply = calculatedSupply[dateKey] || 0;
+      const internalSupply = calculatedSupply[dateKey] || 0;
+      const extSupply = externalSupply[dateKey]?.total || 0;
+      const supply = internalSupply + extSupply;
       const plans = plansByDateMap.get(dateKey) || [];
 
-      let requiredRM = 0;
+      let requiredInternalRM = 0;
+      let requiredExternalRM = 0;
       plans.forEach((p: any) => {
         const spec = specs[p.itemCode];
         const demandInfo = plannedDemandsMap.get(`${p.soNumber}_${p.itemCode}`);
@@ -1256,11 +1400,17 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         if (category === 'product') {
           const yieldPercent = spec?.yieldPercent || 100;
           const req = (Number(p.plannedQty) || 0) / (yieldPercent / 100);
-          requiredRM += req;
+          if (p.rmSource === 'EXTERNAL') requiredExternalRM += req;
+          else requiredInternalRM += req;
         }
       });
+      const requiredRM = requiredInternalRM + requiredExternalRM;
 
-      const balance = supply - requiredRM;
+      // Internal and External RM are separate pools: surplus in one cannot cover a shortage in the other
+      const internalBalance = internalSupply - requiredInternalRM;
+      const externalBalance = extSupply - requiredExternalRM;
+      const shortage = Math.min(0, internalBalance) + Math.min(0, externalBalance);
+      const balance = shortage < -0.5 ? shortage : internalBalance + externalBalance;
       let status: 'shortage' | 'surplus' | 'balanced' | 'unplanned' | 'no_supply_alert' | 'none' = 'none';
 
       if (isCurMonth) {
@@ -1281,7 +1431,11 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
 
       map.set(dateKey, {
         supply,
+        internalSupply,
+        externalSupply: extSupply,
         requiredRM,
+        requiredInternalRM,
+        requiredExternalRM,
         balance,
         status,
         planCount: plans.length
@@ -1291,11 +1445,13 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
     }
 
     return map;
-  }, [currentMonth, calculatedSupply, plansByDateMap, specs, plannedDemandsMap]);
+  }, [currentMonth, calculatedSupply, externalSupply, plansByDateMap, specs, plannedDemandsMap]);
 
   // Overall monthly summary of supply, demand RM, and alert day counts
   const monthlySummary = useMemo(() => {
     let totalSupply = 0;
+    let totalInternalSupply = 0;
+    let totalExternalSupply = 0;
     let totalUsedRM = 0;
     let shortageDays = 0;
     let surplusDays = 0;
@@ -1311,6 +1467,8 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
       const info = dailyBalanceMap.get(key);
       if (info) {
         totalSupply += info.supply;
+        totalInternalSupply += info.internalSupply;
+        totalExternalSupply += info.externalSupply;
         totalUsedRM += info.requiredRM;
         if (info.status === 'shortage' || info.status === 'no_supply_alert') shortageDays++;
         else if (info.status === 'surplus') surplusDays++;
@@ -1322,6 +1480,8 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
 
     return {
       totalSupply,
+      totalInternalSupply,
+      totalExternalSupply,
       totalUsedRM,
       netBalance: totalSupply - totalUsedRM,
       shortageDays,
@@ -1359,7 +1519,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
     let day = startDate;
     let formattedDate = "";
 
-    const hasSupplyData = Object.keys(calculatedSupply).length > 0;
+    const hasSupplyData = Object.keys(calculatedSupply).length > 0 || Object.keys(externalSupply).length > 0;
     const lowerQuery = demandSearchQuery ? demandSearchQuery.toLowerCase() : "";
 
     while (day <= endDate) {
@@ -1370,8 +1530,8 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         const isSelected = selectedDate && isSameDay(day, selectedDate);
         const isToday = isSameDay(day, new Date());
         const dateKey = format(day, 'yyyy-MM-dd');
-        const supplyValue = calculatedSupply[dateKey];
-        const hasSupply = supplyValue !== undefined && supplyValue > 0;
+        const supplyValue = (calculatedSupply[dateKey] || 0) + (externalSupply[dateKey]?.total || 0);
+        const hasSupply = supplyValue > 0;
         const isDisabledBySupply = hasSupplyData && isCurrentMonth && !hasSupply;
 
         const rawDayPlans = plansByDateMap.get(dateKey) || [];
@@ -1403,6 +1563,9 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         const dayInfo = dailyBalanceMap.get(dateKey);
         const dayStatus = dayInfo?.status || 'none';
         const daySupply = dayInfo?.supply || 0;
+        const dayInternalSupply = dayInfo?.internalSupply || 0;
+        const dayExternalSupply = dayInfo?.externalSupply || 0;
+        const dayRequiredExtRM = dayInfo?.requiredExternalRM || 0;
         const dayRequiredRM = dayInfo?.requiredRM || 0;
         const dayBalance = dayInfo?.balance || 0;
         const isDayShortage = dayBalance < -0.5;
@@ -1423,7 +1586,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
           <div
             key={day.toString()}
             onClick={() => (isCurrentMonth && !isDisabledBySupply) ? handleDateClick(cloneDay) : null}
-            title={isCurrentMonth && dayStatus !== 'none' ? `วันที่: ${format(cloneDay, 'dd/MM/yyyy')}\nSupply: ${daySupply.toLocaleString()} kg\nDemand RM: ${dayRequiredRM.toLocaleString()} kg\n${isDayShortage ? `⚠️ เนื้อขาด: -${Math.abs(dayBalance).toLocaleString(undefined, { maximumFractionDigits: 1 })} kg` : isDaySurplus ? `✓ เนื้อคงเหลือ: +${dayBalance.toLocaleString(undefined, { maximumFractionDigits: 1 })} kg` : `✓ สมดุลพอดี: 0 kg`}${isDayLocked ? '\n🔒 วันที่นี้ถูกล็อกแผนการผลิต (Frozen)' : (dayLockedTxCount > 0 ? `\n🔒 มี ${dayLockedTxCount} รายการฟิกซ์ไว้` : '')}` : undefined}
+            title={isCurrentMonth && dayStatus !== 'none' ? `วันที่: ${format(cloneDay, 'dd/MM/yyyy')}\nSupply: ${daySupply.toLocaleString()} kg${dayExternalSupply > 0 ? ` (Internal ${Math.round(dayInternalSupply).toLocaleString()} + External ${Math.round(dayExternalSupply).toLocaleString()})` : ''}\nDemand RM: ${dayRequiredRM.toLocaleString()} kg${dayRequiredExtRM > 0 ? ` (External ${Math.round(dayRequiredExtRM).toLocaleString()})` : ''}\n${isDayShortage ? `⚠️ เนื้อขาด: -${Math.abs(dayBalance).toLocaleString(undefined, { maximumFractionDigits: 1 })} kg` : isDaySurplus ? `✓ เนื้อคงเหลือ: +${dayBalance.toLocaleString(undefined, { maximumFractionDigits: 1 })} kg` : `✓ สมดุลพอดี: 0 kg`}${isDayLocked ? '\n🔒 วันที่นี้ถูกล็อกแผนการผลิต (Frozen)' : (dayLockedTxCount > 0 ? `\n🔒 มี ${dayLockedTxCount} รายการฟิกซ์ไว้` : '')}` : undefined}
             className={`min-h-[135px] p-2 border-r border-b border-slate-200 relative group transition-all flex flex-col justify-between
               ${!isCurrentMonth ? "bg-slate-50 text-slate-400 cursor-not-allowed" : ""}
               ${isCurrentMonth && isDisabledBySupply ? "bg-slate-100/80 cursor-not-allowed opacity-60" : ""}
@@ -1538,12 +1701,29 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
               {/* Daily Supply & Demand Balance Card */}
               {isCurrentMonth && (hasSupply || dayRequiredRM > 0) && (
                 <div className="mt-1.5 p-1 rounded bg-slate-50/90 border border-slate-200/80 text-[9px] space-y-0.5">
-                  <div className="flex justify-between items-center whitespace-nowrap tabular-nums">
-                    <span className="text-slate-500 font-medium">Supply:</span>
-                    <span className="font-bold text-slate-700">
-                      {hasSupply ? `${Math.round(daySupply).toLocaleString()} kg` : '-'}
-                    </span>
-                  </div>
+                  {dayExternalSupply > 0 ? (
+                    <>
+                      <div className="flex justify-between items-center whitespace-nowrap tabular-nums">
+                        <span className="text-slate-500 font-medium">Internal:</span>
+                        <span className="font-bold text-slate-700">
+                          {dayInternalSupply > 0 ? `${Math.round(dayInternalSupply).toLocaleString()} kg` : '-'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center whitespace-nowrap tabular-nums" title="External RM Supply (ซื้อจาก Supplier)">
+                        <span className="text-violet-600 font-medium">External:</span>
+                        <span className="font-bold text-violet-700">
+                          {Math.round(dayExternalSupply).toLocaleString()} kg
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex justify-between items-center whitespace-nowrap tabular-nums">
+                      <span className="text-slate-500 font-medium">Supply:</span>
+                      <span className="font-bold text-slate-700">
+                        {hasSupply ? `${Math.round(daySupply).toLocaleString()} kg` : '-'}
+                      </span>
+                    </div>
+                  )}
                   {dayRequiredRM > 0 && (
                     <div className="flex justify-between items-center whitespace-nowrap tabular-nums">
                       <span className="text-slate-500 font-medium">Demand:</span>
@@ -1607,7 +1787,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
       days = [];
     }
     return <div className="flex-1 overflow-auto bg-white">{rows}</div>;
-  }, [currentMonth, calculatedSupply, plansByDateMap, selectedDate, demandSearchQuery, plannedDemandsMap, dailyBalanceMap, calendarAlertFilter]);
+  }, [currentMonth, calculatedSupply, externalSupply, plansByDateMap, selectedDate, demandSearchQuery, plannedDemandsMap, dailyBalanceMap, calendarAlertFilter]);
 
   return (
     <div className={`h-full flex flex-col p-4 gap-4 bg-slate-50/50 ${(isDraggingBottom || isDraggingRight) ? 'select-none pointer-events-auto' : ''}`}>
@@ -1647,6 +1827,13 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
                   <span className="font-bold text-blue-700">
                     {monthlySummary.totalSupply.toLocaleString(undefined, { maximumFractionDigits: 1 })} kg
                   </span>
+                  {monthlySummary.totalExternalSupply > 0 && (
+                    <span className="text-[10px] text-slate-500 whitespace-nowrap">
+                      (Internal {monthlySummary.totalInternalSupply.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                      {' · '}
+                      <span className="text-violet-700 font-semibold">External {monthlySummary.totalExternalSupply.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>)
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-md border border-slate-200 shadow-2xs">
                   <span className="text-slate-500 font-medium text-[11px]">Demand RM รวม:</span>
@@ -1824,7 +2011,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
                     }}
                     animateRows={true}
                     onCellValueChanged={async (event) => {
-                      if (event.colDef.field === 'plannedQty' || event.colDef.field === 'allocatedRmSize') {
+                      if (event.colDef.field === 'plannedQty' || event.colDef.field === 'allocatedRmSize' || event.colDef.field === 'rmSource') {
                         const { data, newValue, oldValue } = event;
                         if (newValue !== oldValue) {
                           // Find all splits for this item in the grid
@@ -1896,6 +2083,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
                 partName={partName}
                 dailyPlans={dailyPlans}
                 calculatedSupply={calculatedSupply}
+                externalSupply={externalSupply}
                 plannedDemands={plannedDemands}
                 specs={specs}
               />
@@ -2012,6 +2200,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         demandColDefs={demandColDefs}
         onRowSelected={onRowSelected}
         onRowDataUpdated={onRowDataUpdated}
+        onCellValueChanged={onDemandCellValueChanged}
         handleCreateDemand={handleCreateDemand}
         isCreatingDemand={isCreatingDemand}
         handleClearDemand={handleClearDemand}
@@ -2031,6 +2220,7 @@ export default function MpsPage({ params }: { params: Promise<{ part: string }> 
         currentMonth={currentMonth}
         plannedDemands={plannedDemands}
         calculatedSupply={calculatedSupply}
+        externalSupply={externalSupply}
         partName={partName}
         fetchCalendarData={fetchCalendarData}
         fetchPlannedDemands={fetchPlannedDemands}

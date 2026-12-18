@@ -13,6 +13,8 @@ interface DpsSupplyModalProps {
   onConfirm: (selectedData: any[]) => void;
   onClear?: () => void;
   isSaving: boolean;
+  /** No DPS.EDIT permission: view only */
+  readOnly?: boolean;
 }
 
 export const DpsSupplyModal: React.FC<DpsSupplyModalProps> = ({
@@ -23,16 +25,19 @@ export const DpsSupplyModal: React.FC<DpsSupplyModalProps> = ({
   isFetchingSupplies,
   onConfirm,
   onClear,
-  isSaving
+  isSaving,
+  readOnly = false,
 }) => {
   const gridRef = useRef<AgGridReact>(null);
   const [selectedCount, setSelectedCount] = useState(0);
 
   const [colDefs] = useState<ColDef[]>([
     { field: "sublot", headerName: "Sublot", sortable: true, filter: true, width: 150 },
+    { field: "shift", headerName: "กะ", sortable: true, filter: true, width: 90, valueFormatter: p => p.value || '-' },
     { field: "count", headerName: "จำนวนไก่เข้า (Birds)", sortable: true, type: 'numericColumn', valueFormatter: p => p.value > 0 ? p.value.toLocaleString() : '-' },
     { field: "avgWeight", headerName: "น้ำหนักเฉลี่ย (Kg)", sortable: true, type: 'numericColumn', valueFormatter: p => p.value > 0 ? p.value.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '-' },
-    { field: "totalWeight", headerName: "น้ำหนักรวม (Kg)", sortable: true, type: 'numericColumn', valueFormatter: p => p.value > 0 ? p.value.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '-', flex: 1 },
+    { field: "birdWeight", headerName: "น้ำหนักไก่รวม (Kg)", sortable: true, type: 'numericColumn', valueFormatter: p => p.value > 0 ? p.value.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '-' },
+    { field: "totalWeight", headerName: "RM ของ Part (Kg)", sortable: true, type: 'numericColumn', valueFormatter: p => p.value > 0 ? p.value.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '-', flex: 1 },
   ]);
 
   if (!isOpen) return null;
@@ -129,7 +134,7 @@ export const DpsSupplyModal: React.FC<DpsSupplyModalProps> = ({
             >
               Close
             </button>
-            <button 
+            {!readOnly && <button
               onClick={handleConfirm}
               disabled={isSaving || isFetchingSupplies || selectedCount === 0}
               className="px-6 py-2 bg-primary text-white font-medium rounded-lg hover:bg-primary/90 shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
@@ -140,7 +145,7 @@ export const DpsSupplyModal: React.FC<DpsSupplyModalProps> = ({
                 <Package size={18} />
               )}
               Create Supply {selectedCount > 0 && `(${selectedCount})`}
-            </button>
+            </button>}
           </div>
         </div>
       </div>

@@ -9,12 +9,15 @@ import {
 } from 'date-fns';
 import prisma from '../../../lib/prisma';
 import { ManpowerService } from '../../manpower/manpower.service';
+import { MachineCapacityService } from '../../machine-capacity/machine-capacity.service';
 import { MpsService } from '../mps.service';
+import { parseSizeBreakdown, scaleSizeKg, SizeKg } from '../utils/rmSizeMapping';
 
 @Injectable()
 export class MpsExportService {
   constructor(
     private readonly manpowerService: ManpowerService,
+    private readonly machineCapacityService: MachineCapacityService,
     @Inject(forwardRef(() => MpsService))
     private readonly mpsService: MpsService,
   ) {}
@@ -46,6 +49,12 @@ export class MpsExportService {
         partName,
         planDate: { gte: monthStart, lte: monthEnd },
       },
+    });
+    // Child part with a size mapping: RM per size from the parent's sizes
+    const sizeSplitMap = new Map<string, SizeKg[]>();
+    supplies.forEach((s) => {
+      const split = parseSizeBreakdown(s.sizeBreakdown);
+      if (split) sizeSplitMap.set(format(new Date(s.planDate), 'yyyy-MM-dd'), split);
     });
     const supplyMap = new Map<string, number>();
     supplies.forEach((s) => {
@@ -150,67 +159,118 @@ export class MpsExportService {
       console.warn('Manpower data not available for export:', err);
     }
 
-    // 5. Fetch MACHINE EXECUTION DATA (Dedicated for BIL Toridas, BL I-Cut, or any registered machine)
-    const partUpper = partName.toUpperCase();
+    // 5. Fetch MACHINE EXECUTION DATA dynamically from MachineMaster (preserving exact Excel layout)
+    const registeredMachines = await prisma.machineMaster.findMany({
+      where: { partName },
+      orderBy: { orderIndex: 'asc' },
+    });
+
     let machineBlockTitle = '';
-    let machineColumns: { key: string; label: string; width: number; numFmt: string; isAvgSummary?: boolean }[] = [];
+    const machineColumns: {
+      key: string;
+      label: string;
+      width: number;
+      numFmt: string;
+      isAvgSummary?: boolean;
+    }[] = [];
     const dailyMachineDataMap = new Map<string, Record<string, number>>();
+    dayDateStrings.forEach((dStr) => dailyMachineDataMap.set(dStr, {}));
 
-    if (partUpper === 'BIL') {
-      machineBlockTitle = 'Machine Execution (Toridas TRD-01)';
-      machineColumns = [
-        { key: 'inputKg', label: 'TRD Input (Kg)', width: 14, numFmt: '#,##0' },
-        { key: 'outputKg', label: 'TRD Output BL (Kg)', width: 15, numFmt: '#,##0' },
-        { key: 'lines', label: 'TRD Lines', width: 9, numFmt: '#,##0', isAvgSummary: true },
-        { key: 'shifts', label: 'TRD Shifts', width: 9, numFmt: '#,##0', isAvgSummary: true },
-        { key: 'utilPct', label: 'TRD % Cap', width: 10, numFmt: '0.0%', isAvgSummary: true },
-        { key: 'overflowKg', label: 'TRD Overflow (Kg)', width: 15, numFmt: '#,##0' },
-      ];
+    if (registeredMachines.length > 0) {
+      machineBlockTitle =
+        registeredMachines.length === 1
+          ? registeredMachines[0].machineType === 'TORIDAS'
+            ? `Machine Execution (Toridas ${registeredMachines[0].machineCode})`
+            : registeredMachines[0].machineType === 'ICUT'
+              ? `Machine Execution (I-Cut ${registeredMachines[0].machineCode})`
+              : `Machine Execution (${registeredMachines[0].machineName} ${registeredMachines[0].machineCode})`
+          : `Machine Execution (${partName.toUpperCase()})`;
 
-      try {
-        const toridasRes = await this.mpsService.getToridasMetrics('BIL', currentMonthStr);
-        const dailyToridas = toridasRes?.daily || {};
-        dayDateStrings.forEach((dStr) => {
-          const m = dailyToridas[dStr];
-          dailyMachineDataMap.set(dStr, {
-            inputKg: Math.round(m?.toridasInputKg || 0),
-            outputKg: Math.round(m?.bonelessOutputKg || 0),
-            lines: m?.linesNeeded || 0,
-            shifts: m?.shiftsNeeded || 0,
-            utilPct: m ? (m.capacityUtilizationPct || 0) / 100 : 0,
-            overflowKg: Math.round(m?.overflowBoneInKg || 0),
-          });
-        });
-      } catch (err) {
-        console.warn('Failed to load Toridas metrics for export:', err);
-      }
-    } else if (partUpper === 'BL') {
-      machineBlockTitle = 'Machine Execution (I-Cut ICUT-01)';
-      machineColumns = [
-        { key: 'inputRmKg', label: 'I-Cut Input RM (Kg)', width: 15, numFmt: '#,##0' },
-        { key: 'outputBlkKg', label: 'I-Cut Output BLK (Kg)', width: 15, numFmt: '#,##0' },
-        { key: 'coproductBlbKg', label: 'Co-Product BLB (Kg)', width: 15, numFmt: '#,##0' },
-        { key: 'hours', label: 'I-Cut Hours', width: 11, numFmt: '0.0' },
-        { key: 'shifts', label: 'I-Cut Shifts', width: 9, numFmt: '#,##0', isAvgSummary: true },
-        { key: 'utilPct', label: 'I-Cut % Cap', width: 10, numFmt: '0.0%', isAvgSummary: true },
-      ];
+      let toridasLoaded = false;
+      let icutLoaded = false;
+      let capacityPlanCache: any = null;
 
-      try {
-        const icutRes = await this.mpsService.getICutMetrics('BL', currentMonthStr);
-        const dailyIcut = icutRes?.daily || {};
-        dayDateStrings.forEach((dStr) => {
-          const m = dailyIcut[dStr];
-          dailyMachineDataMap.set(dStr, {
-            inputRmKg: Math.round(m?.totalRmRequiredKg || 0),
-            outputBlkKg: Math.round(m?.totalPlannedKg || 0),
-            coproductBlbKg: Math.round(m?.coProductBlbKg || 0),
-            hours: Number((m?.totalHoursNeeded || 0).toFixed(1)),
-            shifts: m?.shiftsNeeded || 0,
-            utilPct: m ? (m.capacityUtilizationPct || 0) / 100 : 0,
-          });
-        });
-      } catch (err) {
-        console.warn('Failed to load I-Cut metrics for export:', err);
+      for (const machine of registeredMachines) {
+        if (machine.machineType === 'TORIDAS' && !toridasLoaded) {
+          toridasLoaded = true;
+          machineColumns.push(
+            { key: 'inputKg', label: 'TRD Input (Kg)', width: 14, numFmt: '#,##0' },
+            { key: 'outputKg', label: 'TRD Output BL (Kg)', width: 15, numFmt: '#,##0' },
+            { key: 'lines', label: 'TRD Lines', width: 9, numFmt: '#,##0', isAvgSummary: true },
+            { key: 'shifts', label: 'TRD Shifts', width: 9, numFmt: '#,##0', isAvgSummary: true },
+            { key: 'utilPct', label: 'TRD % Cap', width: 10, numFmt: '0.0%', isAvgSummary: true },
+            { key: 'overflowKg', label: 'TRD Overflow (Kg)', width: 15, numFmt: '#,##0' },
+          );
+          try {
+            const toridasRes = await this.mpsService.getToridasMetrics(partName, currentMonthStr);
+            const dailyToridas = toridasRes?.daily || {};
+            dayDateStrings.forEach((dStr) => {
+              const m = dailyToridas[dStr];
+              const row = dailyMachineDataMap.get(dStr)!;
+              row.inputKg = Math.round(m?.toridasInputKg || 0);
+              row.outputKg = Math.round(m?.bonelessOutputKg || 0);
+              row.lines = m?.linesNeeded || 0;
+              row.shifts = m?.shiftsNeeded || 0;
+              row.utilPct = m ? (m.capacityUtilizationPct || 0) / 100 : 0;
+              row.overflowKg = Math.round(m?.overflowBoneInKg || 0);
+            });
+          } catch (err) {
+            console.warn('Failed to load Toridas metrics for export:', err);
+          }
+        } else if (machine.machineType === 'ICUT' && !icutLoaded) {
+          icutLoaded = true;
+          machineColumns.push(
+            { key: 'inputRmKg', label: 'I-Cut Input RM (Kg)', width: 15, numFmt: '#,##0' },
+            { key: 'outputBlkKg', label: 'I-Cut Output BLK (Kg)', width: 15, numFmt: '#,##0' },
+            { key: 'coproductBlbKg', label: 'Co-Product BLB (Kg)', width: 15, numFmt: '#,##0' },
+            { key: 'hours', label: 'I-Cut Hours', width: 11, numFmt: '0.0' },
+            { key: 'shifts', label: 'I-Cut Shifts', width: 9, numFmt: '#,##0', isAvgSummary: true },
+            { key: 'utilPct', label: 'I-Cut % Cap', width: 10, numFmt: '0.0%', isAvgSummary: true },
+          );
+          try {
+            const icutRes = await this.mpsService.getICutMetrics(partName, currentMonthStr);
+            const dailyIcut = icutRes?.daily || {};
+            dayDateStrings.forEach((dStr) => {
+              const m = dailyIcut[dStr];
+              const row = dailyMachineDataMap.get(dStr)!;
+              row.inputRmKg = Math.round(m?.totalRmRequiredKg || 0);
+              row.outputBlkKg = Math.round(m?.totalPlannedKg || 0);
+              row.coproductBlbKg = Math.round(m?.coProductBlbKg || 0);
+              row.hours = Number((m?.totalHoursNeeded || 0).toFixed(1));
+              row.shifts = m?.shiftsNeeded || 0;
+              row.utilPct = m ? (m.capacityUtilizationPct || 0) / 100 : 0;
+            });
+          } catch (err) {
+            console.warn('Failed to load I-Cut metrics for export:', err);
+          }
+        } else if (machine.machineType !== 'TORIDAS' && machine.machineType !== 'ICUT') {
+          const prefix = `m_${machine.id}`;
+          machineColumns.push(
+            { key: `${prefix}_load`, label: `${machine.machineCode} Load (Kg)`, width: 14, numFmt: '#,##0' },
+            { key: `${prefix}_hrs`, label: `${machine.machineCode} Hrs`, width: 11, numFmt: '0.0' },
+            { key: `${prefix}_shifts`, label: `${machine.machineCode} Shifts`, width: 9, numFmt: '#,##0', isAvgSummary: true },
+            { key: `${prefix}_util`, label: `${machine.machineCode} % Cap`, width: 10, numFmt: '0.0%', isAvgSummary: true },
+          );
+          try {
+            if (!capacityPlanCache) {
+              capacityPlanCache = await this.machineCapacityService.getDailyPlan(
+                partName,
+                currentMonthStr,
+              );
+            }
+            const machineMatrix = capacityPlanCache?.matrix?.[machine.id] || {};
+            dayDateStrings.forEach((dStr) => {
+              const cell = machineMatrix[dStr];
+              const row = dailyMachineDataMap.get(dStr)!;
+              row[`${prefix}_load`] = Math.round(cell?.plannedLoadKg || 0);
+              row[`${prefix}_hrs`] = Number((cell?.requiredHours || 0).toFixed(1));
+              row[`${prefix}_shifts`] = cell?.shiftsCount || 0;
+              row[`${prefix}_util`] = cell ? (cell.utilizationPct || 0) / 100 : 0;
+            });
+          } catch (err) {
+            console.warn(`Failed to load capacity metrics for ${machine.machineCode}:`, err);
+          }
+        }
       }
     }
 
@@ -245,10 +305,19 @@ export class MpsExportService {
     const dailyRmSizeKgMap = new Map<string, Map<number, number>>();
     dayDateStrings.forEach((dStr) => {
       const daySupply = supplyMap.get(dStr) || 0;
-      const avgWt = avgWeightMap.get(dStr) || 2.8;
+      const avgWt = avgWeightMap.get(dStr) || 0;
       const sizeKgMap = new Map<number, number>();
+      const daySplit = sizeSplitMap.get(dStr);
 
-      if (daySupply > 0 && chickenWeightRanges.length > 0) {
+      if (daySplit && daySupply > 0) {
+        for (const x of scaleSizeKg(daySplit, daySupply)) {
+          if (x.partRmSizeId === null) continue;
+          sizeKgMap.set(
+            x.partRmSizeId,
+            (sizeKgMap.get(x.partRmSizeId) || 0) + Math.round(x.kg),
+          );
+        }
+      } else if (daySupply > 0 && avgWt > 0 && chickenWeightRanges.length > 0) {
         let matchedCw = chickenWeightRanges.find((cw) => {
           const minOk = cw.minWeight == null || avgWt >= Number(cw.minWeight);
           const maxOk = cw.maxWeight == null || avgWt <= Number(cw.maxWeight);

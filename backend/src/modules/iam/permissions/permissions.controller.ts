@@ -10,13 +10,13 @@ export class PermissionsController {
   constructor(private readonly permissionsService: PermissionsService) {}
 
   @Get()
-  @RequirePermissions('USER.VIEW')
+  @RequirePermissions('PERMISSION.VIEW')
   findAll() {
     return this.permissionsService.findAll();
   }
 
   @Get('matrix')
-  @RequirePermissions('USER.VIEW')
+  @RequirePermissions('PERMISSION.VIEW')
   getPermissionMatrix() {
     return this.permissionsService.getPermissionMatrix();
   }

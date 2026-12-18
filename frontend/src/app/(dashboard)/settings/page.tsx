@@ -5,6 +5,8 @@ import * as Tabs from '@radix-ui/react-tabs';
 import { Database, Settings2, LayoutTemplate, Cpu } from 'lucide-react';
 import SimulatorSettings from './components/SimulatorSettings';
 import ErpSettings from './components/ErpSettings';
+import ErpBatchSettings from './components/ErpBatchSettings';
+import OracleConnectionSettings from './components/OracleConnectionSettings';
 import UiSettings from './components/UiSettings';
 import CapacitySettings from './components/CapacitySettings';
 
@@ -58,6 +60,8 @@ export default function SettingsPage() {
 
         <Tabs.Content value="erp" className="flex-1 outline-none">
           <ErpSettings />
+          <OracleConnectionSettings />
+          <ErpBatchSettings />
         </Tabs.Content>
 
         <Tabs.Content value="ui" className="flex-1 outline-none">

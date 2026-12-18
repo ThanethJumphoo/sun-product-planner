@@ -1,8 +1,10 @@
 'use client';
 
 import React, { useState } from 'react';
+import { toast } from 'react-hot-toast';
 import { Modal } from '../../../../components/shared/Modal';
 import { useUser } from '../api/queries';
+import { useResetPassword } from '../api/mutations';
 import { useUsersUIStore } from '../stores/ui.store';
 import { AuthProvider } from '../types/enums';
 
@@ -10,6 +12,7 @@ export function ResetPasswordDialog() {
   const { isEditDrawerOpen, selectedUserId } = useUsersUIStore(); // assuming it might be triggered from edit or list
   const [isOpen, setIsOpen] = useState(false);
   const [newPassword, setNewPassword] = useState('');
+  const { mutateAsync: resetPassword, isPending: isResetting } = useResetPassword();
   
   // Note: UI Store should probably have an isOpen/close for this specifically, 
   // but for the sake of isolation, we bind it locally or assume it's controlled elsewhere.
@@ -21,8 +24,14 @@ export function ResetPasswordDialog() {
 
   const handleReset = async () => {
     if (!selectedUserId || !newPassword) return;
-    // Call reset password mutation here
-    setIsOpen(false);
+    try {
+      await resetPassword({ id: selectedUserId, newPassword });
+      toast.success('Password reset successfully');
+      setNewPassword('');
+      setIsOpen(false);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to reset password');
+    }
   };
 
   const isLocalProvider = user?.authProvider === AuthProvider.LOCAL;
@@ -47,10 +56,10 @@ export function ResetPasswordDialog() {
           </button>
           <button
             onClick={handleReset}
-            disabled={!isLocalProvider || !newPassword || newPassword.length < 8}
+            disabled={!isLocalProvider || !newPassword || newPassword.length < 8 || isResetting}
             className="rounded-md bg-danger px-4 py-2 text-sm font-medium text-white hover:bg-danger/90 disabled:opacity-50"
           >
-            Force Reset
+            {isResetting ? 'Resetting...' : 'Force Reset'}
           </button>
         </>
       }

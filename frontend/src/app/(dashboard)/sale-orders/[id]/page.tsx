@@ -9,6 +9,8 @@ import { toast } from "react-hot-toast";
 import { format } from "date-fns";
 import Link from "next/link";
 
+const INACTIVE_STATUSES = ['CANCELLED', 'DELETED'];
+
 export default function SaleOrderLinePage({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
   const headerId = unwrappedParams.id;
@@ -17,7 +19,25 @@ export default function SaleOrderLinePage({ params }: { params: Promise<{ id: st
   const [isLoading, setIsLoading] = useState(false);
 
   const colDefs = useMemo<ColDef[]>(() => [
+    { field: "erpLineNumber", headerName: "Line", sortable: true, filter: true, maxWidth: 100 },
     { field: "erpItemCode", headerName: "Item Code", sortable: true, filter: true },
+    {
+      field: "erpLineStatus",
+      headerName: "Status",
+      sortable: true,
+      filter: true,
+      // CANCELLED / DELETED (gone from Oracle) lines are no demand: hidden in Demand Planning and MPS
+      cellRenderer: (p: { value?: string | null }) => {
+        if (!p.value) return <span className="text-slate-400">-</span>;
+        const inactive = INACTIVE_STATUSES.includes(p.value);
+        return (
+          <span className={`px-2 py-0.5 rounded text-xs font-semibold ${inactive ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-slate-600'}`}
+            title={p.value === 'DELETED' ? 'ไม่พบ Line นี้ใน Oracle แล้ว (ถูกลบ) — ไม่นำไปวางแผน' : inactive ? 'Line ถูกยกเลิก — ไม่นำไปวางแผน' : undefined}>
+            {p.value}
+          </span>
+        );
+      },
+    },
     { 
       field: "orderedQuantity", 
       headerName: "Quantity", 
@@ -100,6 +120,7 @@ export default function SaleOrderLinePage({ params }: { params: Promise<{ id: st
             paginationPageSize={50}
             animateRows={true}
             loading={isLoading}
+            rowClassRules={{ 'text-slate-400 line-through': (p) => INACTIVE_STATUSES.includes(p.data?.erpLineStatus) }}
           />
         </div>
       </div>

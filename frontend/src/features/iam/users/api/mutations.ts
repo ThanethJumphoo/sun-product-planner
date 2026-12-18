@@ -39,3 +39,10 @@ export const useDisableUser = () => {
     },
   });
 };
+
+export const useResetPassword = () => {
+  return useMutation({
+    mutationFn: ({ id, newPassword }: { id: number; newPassword: string }) =>
+      usersService.resetPassword(id, newPassword),
+  });
+};

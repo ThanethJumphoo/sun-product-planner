@@ -4,6 +4,7 @@ import { CronJob } from 'cron';
 import { SystemSettingsService } from '../../system-settings/system-settings.service';
 import { OracleService } from '../../oracle/oracle.service';
 import prisma from '../../../lib/prisma';
+import { activeLineWhere } from './line-status';
 
 @Injectable()
 export class ErpSaleOrderService implements OnModuleInit {
@@ -170,7 +171,11 @@ export class ErpSaleOrderService implements OnModuleInit {
                ODL.UNIT_SELLING_PRICE  AS UNIT_SELLING_PRICE,
                ODL.SCHEDULE_SHIP_DATE  AS SCHEDULE_SHIP_DATE,
                ODL.CREATION_DATE       AS ERP_CREATION_DATE,
-               ODL.LAST_UPDATE_DATE    AS ERP_LAST_UPDATE_DATE
+               ODL.LAST_UPDATE_DATE    AS ERP_LAST_UPDATE_DATE,
+               CASE
+                 WHEN ODL.CANCELLED_FLAG = 'Y' THEN 'CANCELLED'
+                 ELSE ODL.FLOW_STATUS_CODE
+               END                     AS LINE_STATUS
         FROM   OE_ORDER_LINES_ALL ODL
                JOIN MTL_SYSTEM_ITEMS_B ITM ON ITM.INVENTORY_ITEM_ID = ODL.INVENTORY_ITEM_ID AND ITM.ORGANIZATION_ID = ODL.ORG_ID
         WHERE  ODL.ORG_ID = :orgId
@@ -191,6 +196,9 @@ export class ErpSaleOrderService implements OnModuleInit {
         }
         this.logger.log(`Delta Sync: Upserted ${lines.length} Lines`);
       }
+
+      // 3. Lines deleted in Oracle never come back from the query above
+      await this.markDeletedLines(minShipDate);
     } catch (error) {
       this.logger.error('Error in Background Delta Sync', error);
     }
@@ -324,7 +332,11 @@ export class ErpSaleOrderService implements OnModuleInit {
                ODL.UNIT_SELLING_PRICE  AS UNIT_SELLING_PRICE,
                ODL.SCHEDULE_SHIP_DATE  AS SCHEDULE_SHIP_DATE,
                ODL.CREATION_DATE       AS ERP_CREATION_DATE,
-               ODL.LAST_UPDATE_DATE    AS ERP_LAST_UPDATE_DATE
+               ODL.LAST_UPDATE_DATE    AS ERP_LAST_UPDATE_DATE,
+               CASE
+                 WHEN ODL.CANCELLED_FLAG = 'Y' THEN 'CANCELLED'
+                 ELSE ODL.FLOW_STATUS_CODE
+               END                     AS LINE_STATUS
         FROM   OE_ORDER_LINES_ALL ODL
                JOIN OE_ORDER_HEADERS_ALL ODH ON ODH.HEADER_ID = ODL.HEADER_ID
                JOIN OE_TRANSACTION_TYPES_TL ODT ON ODT.TRANSACTION_TYPE_ID = ODH.ORDER_TYPE_ID
@@ -364,10 +376,69 @@ export class ErpSaleOrderService implements OnModuleInit {
         lineStream.on('error', (err) => reject(err));
       });
 
-      return { success: true, headerCount, lineCount };
+      const deletedLines = await this.markDeletedLines(minShipDate);
+
+      return { success: true, headerCount, lineCount, deletedLines };
     } catch (error) {
       this.logger.error('Error during ERP Sale Order sync setup', error);
       throw error;
+    }
+  }
+
+  /**
+   * Lines that no longer exist in Oracle (deleted from an ENTERED order) are never returned by
+   * the line queries, so they would stay as demand forever: mark them DELETED (kept for history).
+   * Only ERP lines (not manual / Excel orders), shipping from minShipDate, not already inactive.
+   * Never marks anything when Oracle cannot be read. Returns the number of lines marked.
+   */
+  private async markDeletedLines(minShipDate: string): Promise<number> {
+    try {
+      const local = await prisma.erpSaleOrderLine.findMany({
+        where: {
+          scheduleShipDate: { gte: new Date(minShipDate) },
+          ...activeLineWhere(),
+        },
+        select: { id: true, erpOrderLineId: true },
+      });
+      const erpLines = local.filter((l) => /^\d+$/.test(l.erpOrderLineId));
+      if (erpLines.length === 0) return 0;
+
+      const found = new Set<string>();
+      const ORACLE_IN_LIMIT = 1000;
+      for (let i = 0; i < erpLines.length; i += ORACLE_IN_LIMIT) {
+        const chunk = erpLines.slice(i, i + ORACLE_IN_LIMIT);
+        const binds: Record<string, number> = {};
+        chunk.forEach((l, idx) => (binds[`l${idx}`] = Number(l.erpOrderLineId)));
+        const rows = await this.oracleService.executeQuery(
+          `SELECT LINE_ID FROM OE_ORDER_LINES_ALL WHERE LINE_ID IN (${chunk
+            .map((_, idx) => `:l${idx}`)
+            .join(',')})`,
+          binds,
+        );
+        rows.forEach((r: any) => found.add(String(r.LINE_ID)));
+      }
+
+      const missing = erpLines.filter((l) => !found.has(l.erpOrderLineId));
+      if (missing.length === 0) return 0;
+      // Safety net: half of the lines gone at once means a wrong connection / org, not deletions
+      if (erpLines.length >= 20 && missing.length > erpLines.length / 2) {
+        this.logger.warn(
+          `Sale order lines check: ${missing.length}/${erpLines.length} lines not found in Oracle - not marked (check the ERP connection)`,
+        );
+        return 0;
+      }
+      const SQL_SERVER_CHUNK = 1000;
+      for (let i = 0; i < missing.length; i += SQL_SERVER_CHUNK) {
+        await prisma.erpSaleOrderLine.updateMany({
+          where: { id: { in: missing.slice(i, i + SQL_SERVER_CHUNK).map((l) => l.id) } },
+          data: { erpLineStatus: 'DELETED', lastSyncedAt: new Date() },
+        });
+      }
+      this.logger.log(`Sale order lines deleted in Oracle: ${missing.length} marked DELETED`);
+      return missing.length;
+    } catch (err) {
+      this.logger.error('Failed to check sale order lines deleted in Oracle', err);
+      return 0;
     }
   }
 
@@ -441,9 +512,13 @@ export class ErpSaleOrderService implements OnModuleInit {
           FROM   OE_ORDER_HEADERS_ALL ODH
                  JOIN OE_TRANSACTION_TYPES_TL ODT ON ODT.TRANSACTION_TYPE_ID = ODH.ORDER_TYPE_ID
                  LEFT JOIN AR_CUSTOMERS CUS ON CUS.CUSTOMER_ID = ODH.SOLD_TO_ORG_ID
-          WHERE  ODH.HEADER_ID IN (${missing.slice(0, 1000).join(',')})
+          WHERE  ODH.HEADER_ID IN (${missing.slice(0, 1000).map((_, idx) => `:hid${idx}`).join(',')})
         `;
-        const fetched = await this.oracleService.executeQuery(missingSql);
+        const binds: Record<string, any> = {};
+        missing.slice(0, 1000).forEach((id, idx) => {
+          binds[`hid${idx}`] = Number(id);
+        });
+        const fetched = await this.oracleService.executeQuery(missingSql, binds);
         if (fetched.length > 0) {
           await this.processChunk(fetched);
           fetched.forEach((h: any) =>
@@ -482,6 +557,7 @@ export class ErpSaleOrderService implements OnModuleInit {
               ? new Date(r.SCHEDULE_SHIP_DATE)
               : null,
             erpLastUpdateDate: new Date(r.ERP_LAST_UPDATE_DATE),
+            erpLineStatus: r.LINE_STATUS ? String(r.LINE_STATUS) : null,
             lastSyncedAt: new Date(),
           },
           create: {
@@ -500,6 +576,7 @@ export class ErpSaleOrderService implements OnModuleInit {
               : null,
             erpCreationDate: new Date(r.ERP_CREATION_DATE),
             erpLastUpdateDate: new Date(r.ERP_LAST_UPDATE_DATE),
+            erpLineStatus: r.LINE_STATUS ? String(r.LINE_STATUS) : null,
           },
         }),
       ),

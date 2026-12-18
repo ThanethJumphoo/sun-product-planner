@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo } from 'react';
+import { toast } from 'react-hot-toast';
 import { Drawer } from '../../../../components/shared/Drawer';
 import { UserForm } from './UserForm';
 import { useUsersUIStore } from '../stores/ui.store';
@@ -36,10 +37,10 @@ export function EditUserDrawer() {
     if (!selectedUserId) return;
     try {
       await updateUser({ id: selectedUserId, data });
-      // Show toast success
+      toast.success('User updated successfully');
       closeEditDrawer();
-    } catch (error) {
-      console.error(error);
+    } catch (error: any) {
+      toast.error(error?.response?.data?.message || 'Failed to update user');
     }
   };
 

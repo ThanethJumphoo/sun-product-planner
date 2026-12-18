@@ -1,5 +1,6 @@
 import prisma from '../src/lib/prisma';
 import * as bcrypt from 'bcrypt';
+import { SYSTEM_PERMISSIONS } from '../src/modules/iam/permissions/permission-catalog';
 
 async function main() {
   console.log('Starting seed...');
@@ -33,14 +34,7 @@ async function main() {
   console.log(`Plant: ${plant.plantName}`);
 
   // 3. Create Permissions
-  const permissionCodes = [
-    { permissionCode: 'USER.VIEW', permissionName: 'View Users', moduleName: 'USER', description: 'View user list and details' },
-    { permissionCode: 'USER.CREATE', permissionName: 'Create User', moduleName: 'USER', description: 'Create new users' },
-    { permissionCode: 'USER.EDIT', permissionName: 'Edit User', moduleName: 'USER', description: 'Edit existing users' },
-    { permissionCode: 'ROLE.VIEW', permissionName: 'View Roles', moduleName: 'ROLE', description: 'View role list and details' },
-    { permissionCode: 'ROLE.CREATE', permissionName: 'Create Role', moduleName: 'ROLE', description: 'Create new roles' },
-    { permissionCode: 'ROLE.EDIT', permissionName: 'Edit Role', moduleName: 'ROLE', description: 'Edit existing roles' },
-  ];
+  const permissionCodes = SYSTEM_PERMISSIONS;
 
   const createdPermissions: any[] = [];
   for (const p of permissionCodes) {
@@ -65,13 +59,18 @@ async function main() {
         roleName: 'System Administrator',
         description: 'Super Administrator with full access',
         isSystemRole: true,
-        permissions: {
-          create: createdPermissions.map(p => ({
-            permissionId: p.id
-          }))
-        }
       },
     });
+  }
+  for (const perm of createdPermissions) {
+    const exists = await prisma.rolePermission.findUnique({
+      where: { roleId_permissionId: { roleId: superAdminRole.id, permissionId: perm.id } },
+    });
+    if (!exists) {
+      await prisma.rolePermission.create({
+        data: { roleId: superAdminRole.id, permissionId: perm.id },
+      });
+    }
   }
   console.log(`Role: ${superAdminRole.roleName}`);
 

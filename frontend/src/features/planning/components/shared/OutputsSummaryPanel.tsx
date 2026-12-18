@@ -35,8 +35,12 @@ function OutputsSummaryPanelComponent({
   partName, 
   dailyPlans = [],
   specs = {},
-  toridasMetrics
+  toridasMetrics,
+  // DPS: Toridas by-products of the shown sublot only (null while loading). When given, the
+  // day-level MPS metrics are not used.
+  toridasByProducts
 }: any) {
+  const usesSublotToridas = toridasByProducts !== undefined;
   const [isLoading, setIsLoading] = useState(false);
   const [boardData, setBoardData] = useState<any>(null);
   const [internalToridasMetrics, setInternalToridasMetrics] = useState<any>(null);
@@ -77,7 +81,7 @@ function OutputsSummaryPanelComponent({
   useEffect(() => {
     if (!selectedDate || !partName) return;
     if (partName.toUpperCase() !== 'BIL') return;
-    if (toridasMetrics) return;
+    if (toridasMetrics || usesSublotToridas) return;
 
     const fetchToridas = async () => {
       try {
@@ -92,9 +96,15 @@ function OutputsSummaryPanelComponent({
     };
 
     fetchToridas();
-  }, [selectedDate, partName, toridasMetrics]);
+  }, [selectedDate, partName, toridasMetrics, usesSublotToridas]);
 
   const effectiveToridasMetrics = toridasMetrics || internalToridasMetrics;
+  // DPS passes the sublot's own Toridas by-products (any parent part); MPS keeps the day metrics (BIL)
+  const toridasBps: any[] | null = usesSublotToridas
+    ? toridasByProducts
+    : partName?.toUpperCase() === 'BIL'
+      ? effectiveToridasMetrics?.byProducts ?? null
+      : null;
 
   const outputSummary = useMemo(() => {
     if (!selectedDate) return [];
@@ -226,9 +236,9 @@ function OutputsSummaryPanelComponent({
       }
     }
 
-    // 2. Toridas By-Products ONLY for BIL (since Toridas machine deboning is part of BIL process)
-    if (partName?.toUpperCase() === 'BIL' && effectiveToridasMetrics?.byProducts) {
-      for (const bp of effectiveToridasMetrics.byProducts) {
+    // 2. Toridas By-Products (Toridas deboning is part of the parent process, e.g. BIL)
+    if (toridasBps && toridasBps.length > 0) {
+      for (const bp of toridasBps) {
         if (!bp.weightKg || bp.weightKg <= 0) continue;
 
         let linkedItems: any[] = [];
@@ -405,7 +415,7 @@ function OutputsSummaryPanelComponent({
       usedWeight: out.usedWeight || 0,
       remainingWeight: out.totalWeight - (out.usedWeight || 0)
     })).sort((a: any, b: any) => b.totalWeight - a.totalWeight);
-  }, [boardData, dailyPlans, specs, partName, effectiveToridasMetrics, selectedDate]);
+  }, [boardData, dailyPlans, specs, toridasBps, selectedDate]);
 
   if (!selectedDate) {
     return null;

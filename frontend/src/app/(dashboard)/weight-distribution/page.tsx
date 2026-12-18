@@ -6,6 +6,7 @@ import api from '@/lib/api';
 import { PartRmSizesManager } from './components/PartRmSizesManager';
 import { PartWeightMatrix } from './components/PartWeightMatrix';
 import { ChickenWeightsManager } from './components/ChickenWeightsManager';
+import { RmSizeMappingManager } from './components/RmSizeMappingManager';
 import { Settings } from 'lucide-react';
 
 export default function WeightDistributionPage() {
@@ -94,6 +95,11 @@ export default function WeightDistributionPage() {
             <PartRmSizesManager 
               partName={selectedPart} 
               onSizesChanged={() => setMatrixRefresh(prev => prev + 1)}
+            />
+            <RmSizeMappingManager
+              key={selectedPart}
+              partName={selectedPart}
+              refreshTrigger={matrixRefresh}
             />
             <PartWeightMatrix 
               partName={selectedPart}

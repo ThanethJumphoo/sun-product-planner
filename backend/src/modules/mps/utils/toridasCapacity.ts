@@ -32,6 +32,7 @@ export interface ToridasDailyResult {
   bonelessOutputKg: number;
   overflowBoneInKg: number;
   byProducts: ToridasByProduct[];
+  missingAvgWeight?: boolean;
 }
 
 export const DEFAULT_TORIDAS_CONFIG: Required<Omit<ToridasConfig, 'byProducts'>> & { byProducts?: ToridasByProduct[] } = {
@@ -83,10 +84,36 @@ export function calculateToridasCapacity(
   const max2ShiftPcs = max1ShiftPcs * 2; // 344,880 pcs
 
   // Weight of one bone-in leg piece:
-  // Leg quarter ratio configurable (default ~25% of bird weight / 2 legs = ~12.5% of bird weight)
-  const safeAvgWeight = avgWeightKg > 0 ? avgWeightKg : 2.8;
+  // If avgWeightKg is missing (<= 0), do NOT hardcode a fallback; return zero capacity with missingAvgWeight flag.
+  if (!avgWeightKg || avgWeightKg <= 0 || offeredWeightKg <= 0) {
+    const byProdDefs = cfg.byProducts || DEFAULT_TORIDAS_BYPRODUCTS;
+    return {
+      dateStr,
+      chickenCount: 0,
+      avgWeightKg: avgWeightKg || 0,
+      pieceWeightKg: 0,
+      offeredPieces: 0,
+      acceptedPieces: 0,
+      overflowPieces: 0,
+      shiftsNeeded: 0,
+      linesNeeded: 0,
+      workersNeeded: 0,
+      capacityUtilizationPct: 0,
+      toridasInputKg: 0,
+      bonelessOutputKg: 0,
+      overflowBoneInKg: offeredWeightKg > 0 ? offeredWeightKg : 0,
+      byProducts: byProdDefs.map((bp) => ({
+        name: bp.name,
+        itemCode: bp.itemCode,
+        yieldPercent: bp.yieldPercent,
+        weightKg: 0,
+      })),
+      missingAvgWeight: offeredWeightKg > 0 && (!avgWeightKg || avgWeightKg <= 0),
+    };
+  }
+
   const legRatio = (cfg.legQuarterRatioPercent || 25) / 100;
-  const pieceWeightKg = Math.max(0.1, (safeAvgWeight * legRatio) / 2);
+  const pieceWeightKg = Math.max(0.1, (avgWeightKg * legRatio) / 2);
 
   // Convert offered weight to pieces
   const offeredPieces = Math.round(offeredWeightKg / pieceWeightKg);
@@ -126,7 +153,7 @@ export function calculateToridasCapacity(
   return {
     dateStr,
     chickenCount,
-    avgWeightKg: Number(safeAvgWeight.toFixed(2)),
+    avgWeightKg: Number(avgWeightKg.toFixed(2)),
     pieceWeightKg: Number(pieceWeightKg.toFixed(3)),
     offeredPieces,
     acceptedPieces,

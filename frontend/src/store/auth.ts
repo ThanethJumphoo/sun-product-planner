@@ -1,20 +1,22 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import api, { setAccessToken } from '@/lib/api';
+import api, { setAccessToken, setRefreshToken } from '@/lib/api';
 
 interface AuthUser {
   id: number;
   username: string;
-  roleId: number;
+  roleId?: number;
+  permissions?: string[];
 }
 
 interface AuthState {
   user: AuthUser | null;
+  permissions: string[];
   isAuthenticated: boolean;
   isLoading: boolean;
   login: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
-  setAuth: (user: AuthUser, token: string) => void;
+  setAuth: (user: AuthUser, token: string, refreshToken?: string | null) => void;
   clearAuth: () => void;
 }
 
@@ -22,6 +24,7 @@ export const useAuthStore = create<AuthState>()(
   persist(
     (set) => ({
       user: null,
+      permissions: [],
       isAuthenticated: false,
       isLoading: false,
 
@@ -30,7 +33,16 @@ export const useAuthStore = create<AuthState>()(
         try {
           const { data } = await api.post('/api/v1/auth/login', { username, password });
           setAccessToken(data.accessToken);
-          set({ user: data.user, isAuthenticated: true, isLoading: false });
+          setRefreshToken(null);
+          const permissions: string[] = Array.isArray(data.user?.permissions)
+            ? data.user.permissions
+            : [];
+          set({
+            user: data.user,
+            permissions,
+            isAuthenticated: true,
+            isLoading: false,
+          });
         } catch (error) {
           set({ isLoading: false });
           throw error;
@@ -44,23 +56,33 @@ export const useAuthStore = create<AuthState>()(
           console.warn('Logout API call failed, proceeding with local cleanup:', error);
         } finally {
           setAccessToken(null);
-          set({ user: null, isAuthenticated: false });
+          setRefreshToken(null);
+          set({ user: null, permissions: [], isAuthenticated: false });
         }
       },
 
       setAuth: (user, token) => {
         setAccessToken(token);
-        set({ user, isAuthenticated: true });
+        setRefreshToken(null);
+        const permissions: string[] = Array.isArray(user?.permissions)
+          ? user.permissions
+          : [];
+        set({ user, permissions, isAuthenticated: true });
       },
 
       clearAuth: () => {
         setAccessToken(null);
-        set({ user: null, isAuthenticated: false });
+        setRefreshToken(null);
+        set({ user: null, permissions: [], isAuthenticated: false });
       },
     }),
     {
       name: 'auth-storage',
-      partialize: (state) => ({ user: state.user, isAuthenticated: state.isAuthenticated }),
+      partialize: (state) => ({
+        user: state.user,
+        permissions: state.permissions,
+        isAuthenticated: state.isAuthenticated,
+      }),
     }
   )
 );

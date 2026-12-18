@@ -1,4 +1,5 @@
 import React from 'react';
+import { toast } from 'react-hot-toast';
 import { Drawer } from '../../../../components/shared/Drawer';
 import { useChickenYieldsUIStore } from '../stores/ui.store';
 import { ChickenYieldForm } from '../forms/ChickenYieldForm';
@@ -21,11 +22,12 @@ export function EditChickenYieldDrawer() {
       { id: selectedChickenYieldId, data: values },
       {
         onSuccess: () => {
+          toast.success('Chicken yield updated successfully');
           closeEditDrawer();
         },
         onError: (error: any) => {
           const msg = error?.response?.data?.message || 'Failed to update yield record';
-          alert(msg);
+          toast.error(msg);
         }
       }
     );

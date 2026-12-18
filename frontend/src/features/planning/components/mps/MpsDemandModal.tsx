@@ -19,6 +19,8 @@ interface MpsDemandModalProps {
   demandColDefs: any[];
   onRowSelected: (e: any) => void;
   onRowDataUpdated: (params: any) => void;
+  /** Target Qty edited in the grid */
+  onCellValueChanged?: (e: any) => void;
   handleCreateDemand: () => void;
   isCreatingDemand: boolean;
   handleClearDemand?: () => void;
@@ -43,6 +45,7 @@ export function MpsDemandModal({
   demandColDefs,
   onRowSelected,
   onRowDataUpdated,
+  onCellValueChanged,
   handleCreateDemand,
   isCreatingDemand,
   handleClearDemand,
@@ -52,10 +55,13 @@ export function MpsDemandModal({
   setHideCompletedDemand
 }: MpsDemandModalProps) {
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
+  const [selectedCount, setSelectedCount] = useState(() => demandData.filter(p => p.isSelected).length);
 
-  const selectedCount = React.useMemo(() => {
-    return demandData.filter(p => p.isSelected).length;
+  React.useEffect(() => {
+    setSelectedCount(demandData.filter(p => p.isSelected).length);
   }, [demandData]);
+  // Lines already saved as demand: saving with fewer selected removes the others
+  const savedCount = demandData.filter(p => p.savedSelected).length;
 
   if (!isOpen) return null;
 
@@ -144,7 +150,9 @@ export function MpsDemandModal({
                         }
                       }
                     });
-                    nodesToSelect.forEach(node => node.setSelected(true));
+                    if (nodesToSelect.length > 0) {
+                      api.setNodesSelected({ nodes: nodesToSelect, newValue: true });
+                    }
                   }
                 }}
                 disabled={isLoadingDemand || isCreatingDemand || isClearingDemand || demandData.length === 0}
@@ -184,6 +192,12 @@ export function MpsDemandModal({
                 }}
                 getRowId={(params: any) => params.data.uniqueRowId || params.data.id || `${params.data.category || ''}_${params.data.soNumber}_${params.data.lineNumber}_${params.data.itemCode}_${params.data.shipDate}`}
                 onRowSelected={onRowSelected}
+                onSelectionChanged={(e) => {
+                  setSelectedCount(e.api.getSelectedNodes().length);
+                }}
+                onCellValueChanged={onCellValueChanged}
+                stopEditingWhenCellsLoseFocus={true}
+                tooltipShowDelay={300}
                 onFirstDataRendered={onRowDataUpdated}
                 onRowDataUpdated={onRowDataUpdated}
                 animateRows={true}
@@ -205,7 +219,7 @@ export function MpsDemandModal({
               ) : (
                 <Trash2 size={16} />
               )}
-              Clear Demand
+              Clear Demand (เดือนนี้)
             </button>
           ) : <div />}
 
@@ -219,7 +233,7 @@ export function MpsDemandModal({
             </button>
             <button 
               onClick={handleCreateDemand}
-              disabled={isLoadingDemand || isCreatingDemand || isClearingDemand || selectedCount === 0}
+              disabled={isLoadingDemand || isCreatingDemand || isClearingDemand || (selectedCount === 0 && savedCount === 0)}
               className="px-6 py-2 bg-primary text-white font-medium rounded-lg hover:bg-primary/90 shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
             >
               {isCreatingDemand ? (
@@ -227,7 +241,7 @@ export function MpsDemandModal({
               ) : (
                 <ShoppingCart size={18} />
               )}
-              <span>Create Demand {selectedCount > 0 ? `(${selectedCount})` : ''}</span>
+              <span>{savedCount > 0 ? 'Save Demand' : 'Create Demand'} {selectedCount > 0 ? `(${selectedCount})` : ''}</span>
             </button>
           </div>
         </div>

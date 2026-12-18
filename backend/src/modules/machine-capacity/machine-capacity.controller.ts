@@ -16,6 +16,7 @@ import {
   BatchSaveActualMachineDto,
   SaveWeeklyDefaultsDto,
 } from './machine-capacity.service';
+import { RequirePermissions } from '../../core/decorators/require-permissions.decorator';
 
 @Controller('api/v1/machine-capacity')
 export class MachineCapacityController {
@@ -28,16 +29,19 @@ export class MachineCapacityController {
   // ==========================================
 
   @Get('machines')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getAllMachines(@Query('partName') partName?: string) {
     return this.machineCapacityService.getAllMachines(partName);
   }
 
   @Post('machines')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async createMachineDirect(@Body() dto: CreateMachineMasterDto) {
     return this.machineCapacityService.createMachine(dto.partName, dto);
   }
 
   @Put('machines/:id')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async updateMachine(
     @Param('id') id: string,
     @Body() dto: UpdateMachineMasterDto,
@@ -46,11 +50,13 @@ export class MachineCapacityController {
   }
 
   @Delete('machines/:id')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async deleteMachine(@Param('id') id: string) {
     return this.machineCapacityService.deleteMachine(Number(id));
   }
 
   @Get('daily-plan')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getDailyPlanDirect(
     @Query('month') month?: string,
     @Query('partName') partName?: string,
@@ -59,6 +65,7 @@ export class MachineCapacityController {
   }
 
   @Post('overrides')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async saveOverridesDirect(
     @Body() overrides: SaveMachineOverrideDto[],
     @Query('partName') partName?: string,
@@ -67,6 +74,7 @@ export class MachineCapacityController {
   }
 
   @Delete('overrides')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async resetOverridesDirect(
     @Query('machineId') machineId?: string,
     @Query('date') date?: string,
@@ -80,6 +88,7 @@ export class MachineCapacityController {
   }
 
   @Get('daily-actual-form')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getDailyActualFormDirect(
     @Query('date') date: string,
     @Query('shift') shift?: string,
@@ -93,6 +102,7 @@ export class MachineCapacityController {
   }
 
   @Post('actual-records')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async saveActualRecordsDirect(
     @Body() dto: BatchSaveActualMachineDto,
     @Query('partName') partName?: string,
@@ -101,6 +111,7 @@ export class MachineCapacityController {
   }
 
   @Delete('actual-records')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async deleteActualRecordsDirect(
     @Query('date') date: string,
     @Query('shift') shift?: string,
@@ -116,6 +127,7 @@ export class MachineCapacityController {
   }
 
   @Get('plan-vs-actual')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getPlanVsActualDirect(
     @Query('month') month?: string,
     @Query('shift') shift?: string,
@@ -129,11 +141,13 @@ export class MachineCapacityController {
   }
 
   @Get('weekly-defaults')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getWeeklyDefaultsDirect(@Query('partName') partName?: string) {
     return this.machineCapacityService.getWeeklyDefaults(partName);
   }
 
   @Put('weekly-defaults')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async saveWeeklyDefaultsDirect(@Body() dto: SaveWeeklyDefaultsDto) {
     return this.machineCapacityService.saveWeeklyDefaults(dto);
   }
@@ -143,11 +157,13 @@ export class MachineCapacityController {
   // ==========================================
 
   @Get(':partName/machines')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getMachines(@Param('partName') partName: string) {
     return this.machineCapacityService.getAllMachines(partName);
   }
 
   @Post(':partName/machines')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async createMachine(
     @Param('partName') partName: string,
     @Body() dto: CreateMachineMasterDto,
@@ -156,6 +172,7 @@ export class MachineCapacityController {
   }
 
   @Get(':partName/daily-plan')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getDailyPlan(
     @Param('partName') partName: string,
     @Query('month') month: string,
@@ -164,6 +181,7 @@ export class MachineCapacityController {
   }
 
   @Post(':partName/overrides')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async saveOverrides(
     @Param('partName') partName: string,
     @Body() overrides: SaveMachineOverrideDto[],
@@ -172,6 +190,7 @@ export class MachineCapacityController {
   }
 
   @Delete(':partName/overrides')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async resetOverrides(
     @Param('partName') partName: string,
     @Query('machineId') machineId?: string,
@@ -185,6 +204,7 @@ export class MachineCapacityController {
   }
 
   @Get(':partName/daily-actual-form')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getDailyActualForm(
     @Param('partName') partName: string,
     @Query('date') date: string,
@@ -198,6 +218,7 @@ export class MachineCapacityController {
   }
 
   @Post(':partName/actual-records')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async saveActualRecords(
     @Param('partName') partName: string,
     @Body() dto: BatchSaveActualMachineDto,
@@ -206,6 +227,7 @@ export class MachineCapacityController {
   }
 
   @Delete(':partName/actual-records')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async deleteActualRecords(
     @Param('partName') partName: string,
     @Query('date') date: string,
@@ -221,6 +243,7 @@ export class MachineCapacityController {
   }
 
   @Get(':partName/plan-vs-actual')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getPlanVsActual(
     @Param('partName') partName: string,
     @Query('month') month: string,
@@ -234,11 +257,13 @@ export class MachineCapacityController {
   }
 
   @Get(':partName/weekly-defaults')
+  @RequirePermissions('MACHINE_CAPACITY.VIEW')
   async getWeeklyDefaults(@Param('partName') partName: string) {
     return this.machineCapacityService.getWeeklyDefaults(partName);
   }
 
   @Put(':partName/weekly-defaults')
+  @RequirePermissions('MACHINE_CAPACITY.EDIT')
   async saveWeeklyDefaults(
     @Param('partName') _partName: string,
     @Body() dto: SaveWeeklyDefaultsDto,

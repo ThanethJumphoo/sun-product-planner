@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
-import { useAuthStore } from '../../stores/auth.store';
-import { usePermissions } from '../../hooks/usePermissions';
+import { useAuthStore } from '@/store/auth';
+import { usePermissions } from '@/hooks/usePermissions';
 
 interface AuthGuardProps {
   children: React.ReactNode;
@@ -11,35 +11,64 @@ interface AuthGuardProps {
   requireAll?: boolean;
 }
 
-export function AuthGuard({ children, requiredPermissions = [], requireAll = false }: AuthGuardProps) {
+export function AuthGuard({
+  children,
+  requiredPermissions = [],
+  requireAll = false,
+}: AuthGuardProps) {
   const router = useRouter();
   const pathname = usePathname();
-  const { isAuthenticated } = useAuthStore();
-  const { hasPermission, hasAllPermissions, hasAnyPermission } = usePermissions();
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const { hasAllPermissions, hasAnyPermission } = usePermissions();
+  const [hydrated, setHydrated] = useState(false);
   const [isAuthorized, setIsAuthorized] = useState(false);
 
   useEffect(() => {
+    if (useAuthStore.persist?.hasHydrated()) {
+      setHydrated(true);
+    } else {
+      const unsub = useAuthStore.persist?.onFinishHydration(() => {
+        setHydrated(true);
+      });
+      return () => unsub?.();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+
     if (!isAuthenticated) {
-      router.replace(`/sun-product-planner/login?callbackUrl=${encodeURIComponent(pathname)}`);
+      setIsAuthorized(false);
+      router.replace(`/login?callbackUrl=${encodeURIComponent(pathname)}`);
       return;
     }
 
     if (requiredPermissions.length > 0) {
-      const isAllowed = requireAll 
-        ? hasAllPermissions(requiredPermissions) 
+      const isAllowed = requireAll
+        ? hasAllPermissions(requiredPermissions)
         : hasAnyPermission(requiredPermissions);
 
       if (!isAllowed) {
-        router.replace('/403'); // Forbidden
+        setIsAuthorized(false);
+        router.replace('/');
         return;
       }
     }
 
     setIsAuthorized(true);
-  }, [isAuthenticated, router, pathname, requiredPermissions, requireAll, hasAllPermissions, hasAnyPermission]);
+  }, [
+    hydrated,
+    isAuthenticated,
+    router,
+    pathname,
+    requiredPermissions,
+    requireAll,
+    hasAllPermissions,
+    hasAnyPermission,
+  ]);
 
-  if (!isAuthorized) {
-    return null; // Or a minimal loading spinner, but keeping it logic-only
+  if (!hydrated || !isAuthorized) {
+    return null;
   }
 
   return <>{children}</>;

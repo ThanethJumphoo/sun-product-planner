@@ -1,67 +1,183 @@
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, parseISO } from 'date-fns';
+import {
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsNumber,
+  IsOptional,
+  IsString,
+  ValidateNested,
+} from 'class-validator';
+import { Type } from 'class-transformer';
 import prisma from '../../lib/prisma';
 import { ProductSpecService } from '../master-data/product-spec/product-spec.service';
 
 export class CreateManpowerRoleDto {
+  @IsString()
   roleName!: string;
+
+  @IsIn(['VARIABLE', 'MACHINE', 'FIXED_OVERRIDE'])
   calculationType!: 'VARIABLE' | 'MACHINE' | 'FIXED_OVERRIDE';
+
+  @IsOptional()
+  @IsNumber()
   defaultWorkers?: number;
+
+  @IsOptional()
   weeklyDefaults?: Record<number, number> | string;
+
+  @IsOptional()
+  @IsNumber()
   workingHoursPerShift?: number;
+
+  @IsOptional()
+  @IsNumber()
   shiftsCount?: number;
+
+  @IsOptional()
+  @IsString()
   machineType?: string;
+
+  @IsOptional()
+  @IsNumber()
   standardSpeedKgHr?: number;
+
+  @IsOptional()
+  @IsNumber()
   orderIndex?: number;
 }
 
 export class UpdateManpowerRoleDto {
+  @IsOptional()
+  @IsString()
   roleName?: string;
+
+  @IsOptional()
+  @IsIn(['VARIABLE', 'MACHINE', 'FIXED_OVERRIDE'])
   calculationType?: 'VARIABLE' | 'MACHINE' | 'FIXED_OVERRIDE';
+
+  @IsOptional()
+  @IsNumber()
   defaultWorkers?: number;
+
+  @IsOptional()
   weeklyDefaults?: Record<number, number> | string;
+
+  @IsOptional()
+  @IsNumber()
   workingHoursPerShift?: number;
+
+  @IsOptional()
+  @IsNumber()
   shiftsCount?: number;
+
+  @IsOptional()
+  @IsString()
   machineType?: string;
+
+  @IsOptional()
+  @IsNumber()
   standardSpeedKgHr?: number;
+
+  @IsOptional()
+  @IsNumber()
   orderIndex?: number;
 }
 
 export class RoleWeeklyDefaultItemDto {
+  @IsNumber()
   roleId!: number;
+
+  @IsOptional()
   weeklyDefaults!: Record<number, number>; // { 0: number, 1: number, 2: number, 3: number, 4: number, 5: number, 6: number }
 }
 
 export class SaveWeeklyDefaultsDto {
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => RoleWeeklyDefaultItemDto)
   roles!: RoleWeeklyDefaultItemDto[];
+
+  @IsOptional()
+  @IsString()
   month?: string;
+
+  @IsOptional()
+  @IsBoolean()
   applyToMonth?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
   overrideExistingOverrides?: boolean;
 }
 
 export class SaveManpowerOverrideDto {
+  @IsString()
   date!: string;
+
+  @IsNumber()
   roleId!: number;
+
+  @IsNumber()
   actualWorkers!: number;
+
+  @IsOptional()
+  @IsString()
   notes?: string;
 }
 
 export class SaveActualManpowerItemDto {
+  @IsNumber()
   roleId!: number;
+
+  @IsNumber()
   presentWorkers!: number;
+
+  @IsOptional()
+  @IsNumber()
   otWorkers?: number;
+
+  @IsOptional()
+  @IsNumber()
   otHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   absentWorkers?: number;
+
+  @IsOptional()
+  @IsNumber()
   borrowedWorkers?: number;
+
+  @IsOptional()
+  @IsNumber()
   loanedWorkers?: number;
+
+  @IsOptional()
+  @IsNumber()
   actualOutputKg?: number;
+
+  @IsOptional()
+  @IsString()
   notes?: string;
 }
 
 export class BatchSaveActualManpowerDto {
+  @IsString()
   date!: string;
+
+  @IsOptional()
+  @IsString()
   shift?: string;
+
+  @IsOptional()
+  @IsString()
   recordedBy?: string;
+
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SaveActualManpowerItemDto)
   records!: SaveActualManpowerItemDto[];
 }
 
@@ -359,12 +475,48 @@ export class ManpowerService {
     // 1. Fetch roles
     const roles = await this.getRolesForPart(partName);
 
-    // 2. Fetch MPS Production transactions for this month and part
-    const mpsPlans = await prisma.mpsProductionTransaction.findMany({
-      where: {
-        partName,
-        planDate: { gte: monthStart, lte: monthEnd },
-      },
+    // 2. Fetch MPS Production transactions, MachineMaster, DailyMachineRecord, and Capacity Settings
+    const [mpsPlans, machines, dailyMachineRecords, capacitySettings] =
+      await Promise.all([
+        prisma.mpsProductionTransaction.findMany({
+          where: {
+            partName,
+            planDate: { gte: monthStart, lte: monthEnd },
+          },
+        }),
+        prisma.machineMaster.findMany({
+          where: { partName },
+        }),
+        prisma.dailyMachineRecord.findMany({
+          where: {
+            partName,
+            date: { gte: monthStart, lte: monthEnd },
+          },
+        }),
+        prisma.systemSetting.findMany({
+          where: { category: 'CAPACITY' },
+        }),
+      ]);
+
+    const capSettingMap = new Map<string, number>();
+    capacitySettings.forEach((s) => {
+      const val = Number(s.value);
+      if (!isNaN(val) && val > 0) {
+        capSettingMap.set(s.key, val);
+      }
+    });
+
+    const machineByType = new Map<string, any>();
+    machines.forEach((m) => {
+      if (!machineByType.has(m.machineType)) {
+        machineByType.set(m.machineType, m);
+      }
+    });
+
+    const dailyMachineMap = new Map<string, any>();
+    dailyMachineRecords.forEach((rec) => {
+      const dKey = `${format(new Date(rec.date), 'yyyy-MM-dd')}_${rec.machineId}`;
+      dailyMachineMap.set(dKey, rec);
     });
 
     // 3. Fetch ProductSpecs for items planned
@@ -430,47 +582,68 @@ export class ManpowerService {
 
         if (role.calculationType === 'VARIABLE') {
           // Cutting Workers formula:
-          // SUMPRODUCT(Qty Demand / Product spec Man Speed) / workingHours (10 ชม./วัน)
-          const workHours =
-            role.workingHoursPerShift && Number(role.workingHoursPerShift) > 0
-              ? Number(role.workingHoursPerShift)
-              : 10.0;
+          // SUMPRODUCT(Qty Demand / Product spec Man Speed) / workingHours
+          const workHours = Number(role.workingHoursPerShift || 0);
           let totalHoursNeeded = 0;
 
-          if (plansToday.length > 0) {
+          if (workHours <= 0) {
+            calculatedWorkers = 0;
+          } else if (plansToday.length > 0) {
             for (const p of plansToday) {
               const spec = specMap.get(p.itemCode);
               const speed =
                 spec?.manSpeed && Number(spec.manSpeed) > 0
                   ? Number(spec.manSpeed)
-                  : role.standardSpeedKgHr && Number(role.standardSpeedKgHr) > 0
-                    ? Number(role.standardSpeedKgHr)
-                    : 45.0; // Standard default speed 45 kg/hr/person
+                  : Number(role.standardSpeedKgHr || 0);
+              if (speed <= 0) continue;
               const plannedQty = Number(p.plannedQty || 0);
               const hoursForItem = plannedQty / speed;
               totalHoursNeeded += hoursForItem;
             }
             calculatedWorkers = Math.ceil(totalHoursNeeded / workHours);
           } else if (totalKgToday > 0) {
-            const speed =
-              role.standardSpeedKgHr && Number(role.standardSpeedKgHr) > 0
-                ? Number(role.standardSpeedKgHr)
-                : 45.0;
-            calculatedWorkers = Math.ceil((totalKgToday / speed) / workHours);
+            const speed = Number(role.standardSpeedKgHr || 0);
+            calculatedWorkers =
+              speed > 0 ? Math.ceil((totalKgToday / speed) / workHours) : 0;
           } else {
             // หากวันใดไม่มีการผลิตหรือไม่มี Order จะแสดงเป็น 0 คน
             calculatedWorkers = 0;
           }
         } else if (role.calculationType === 'MACHINE') {
-          // Machine workers: operate when there is production / machine is active
-          const isMachineActive = totalKgToday > 0;
+          // Machine workers: connect with MachineMaster, DailyMachineRecord, and SystemSetting
+          const linkedMachine = role.machineType
+            ? machineByType.get(role.machineType)
+            : undefined;
+          const machineRec = linkedMachine
+            ? dailyMachineMap.get(`${dStr}_${linkedMachine.id}`)
+            : undefined;
+
+          const isMachineActive = machineRec
+            ? Number(machineRec.plannedLoadKg || 0) > 0 || !!machineRec.isOverridden
+            : totalKgToday > 0;
+
           if (isMachineActive) {
             const dayOfWeek = parseISO(dStr).getDay();
-            let baseWorkers = Number(role.defaultWorkers || 1);
-            if (role.weeklyDefaults && (role.weeklyDefaults as any)[dayOfWeek] !== undefined) {
+            let baseWorkers = Number(role.defaultWorkers || 0);
+            if (
+              role.weeklyDefaults &&
+              (role.weeklyDefaults as any)[dayOfWeek] !== undefined
+            ) {
               baseWorkers = Number((role.weeklyDefaults as any)[dayOfWeek]);
+            } else if (
+              role.machineType === 'TORIDAS' &&
+              capSettingMap.has('toridas_workers_per_line')
+            ) {
+              const lines =
+                capSettingMap.get('toridas_total_lines') ??
+                Number(linkedMachine?.machinesCount || 1);
+              baseWorkers = capSettingMap.get('toridas_workers_per_line')! * lines;
             }
-            calculatedWorkers = Math.ceil(baseWorkers * (role.shiftsCount || 1));
+
+            const shifts = machineRec?.shiftsCount
+              ? Number(machineRec.shiftsCount)
+              : Number(role.shiftsCount || 1);
+            calculatedWorkers = Math.ceil(baseWorkers * shifts);
           } else {
             calculatedWorkers = 0;
           }

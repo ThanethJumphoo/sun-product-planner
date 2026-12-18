@@ -7,17 +7,20 @@ import {
   BatchSaveActualManpowerDto,
   SaveWeeklyDefaultsDto,
 } from './manpower.service';
+import { RequirePermissions } from '../../core/decorators/require-permissions.decorator';
 
 @Controller('api/v1/manpower')
 export class ManpowerController {
   constructor(private readonly manpowerService: ManpowerService) {}
 
   @Get(':partName/roles')
+  @RequirePermissions('MANPOWER.VIEW')
   async getRoles(@Param('partName') partName: string) {
     return this.manpowerService.getRolesForPart(partName);
   }
 
   @Post(':partName/roles')
+  @RequirePermissions('MANPOWER.EDIT')
   async createRole(
     @Param('partName') partName: string,
     @Body() dto: CreateManpowerRoleDto,
@@ -26,6 +29,7 @@ export class ManpowerController {
   }
 
   @Put('roles/:id')
+  @RequirePermissions('MANPOWER.EDIT')
   async updateRole(
     @Param('id') id: string,
     @Body() dto: UpdateManpowerRoleDto,
@@ -34,11 +38,13 @@ export class ManpowerController {
   }
 
   @Delete('roles/:id')
+  @RequirePermissions('MANPOWER.EDIT')
   async deleteRole(@Param('id') id: string) {
     return this.manpowerService.deleteRole(Number(id));
   }
 
   @Get(':partName/daily-plan')
+  @RequirePermissions('MANPOWER.VIEW')
   async getDailyPlan(
     @Param('partName') partName: string,
     @Query('month') month: string,
@@ -47,6 +53,7 @@ export class ManpowerController {
   }
 
   @Post(':partName/overrides')
+  @RequirePermissions('MANPOWER.EDIT')
   async saveOverrides(
     @Param('partName') partName: string,
     @Body() overrides: SaveManpowerOverrideDto[],
@@ -55,6 +62,7 @@ export class ManpowerController {
   }
 
   @Delete(':partName/overrides')
+  @RequirePermissions('MANPOWER.EDIT')
   async resetOverrides(
     @Param('partName') partName: string,
     @Query('roleId') roleId?: string,
@@ -70,6 +78,7 @@ export class ManpowerController {
   // --- Actual Manpower Daily Records & Plan vs Actual ---
 
   @Post(':partName/quick-actual-totals')
+  @RequirePermissions('MANPOWER.EDIT')
   async saveQuickActualTotals(
     @Param('partName') partName: string,
     @Body() items: Array<{ date: string; actualWorkers: number }>,
@@ -78,6 +87,7 @@ export class ManpowerController {
   }
 
   @Get(':partName/actual-records')
+  @RequirePermissions('MANPOWER.VIEW')
   async getActualRecords(
     @Param('partName') partName: string,
     @Query('date') date?: string,
@@ -88,6 +98,7 @@ export class ManpowerController {
   }
 
   @Get(':partName/daily-actual-form')
+  @RequirePermissions('MANPOWER.VIEW')
   async getDailyActualForm(
     @Param('partName') partName: string,
     @Query('date') date: string,
@@ -97,6 +108,7 @@ export class ManpowerController {
   }
 
   @Post(':partName/actual-records')
+  @RequirePermissions('MANPOWER.EDIT')
   async saveActualRecords(
     @Param('partName') partName: string,
     @Body() dto: BatchSaveActualManpowerDto,
@@ -105,6 +117,7 @@ export class ManpowerController {
   }
 
   @Delete(':partName/actual-records')
+  @RequirePermissions('MANPOWER.EDIT')
   async deleteActualRecords(
     @Param('partName') partName: string,
     @Query('date') date: string,
@@ -120,6 +133,7 @@ export class ManpowerController {
   }
 
   @Get(':partName/plan-vs-actual')
+  @RequirePermissions('MANPOWER.VIEW')
   async getPlanVsActual(
     @Param('partName') partName: string,
     @Query('month') month: string,
@@ -131,11 +145,13 @@ export class ManpowerController {
   // --- Day-of-Week (Sun-Sat) Defaults ---
 
   @Get(':partName/weekly-defaults')
+  @RequirePermissions('MANPOWER.VIEW')
   async getWeeklyDefaults(@Param('partName') partName: string) {
     return this.manpowerService.getWeeklyDefaults(partName);
   }
 
   @Put(':partName/weekly-defaults')
+  @RequirePermissions('MANPOWER.EDIT')
   async saveWeeklyDefaults(
     @Param('partName') partName: string,
     @Body() dto: SaveWeeklyDefaultsDto,
@@ -143,4 +159,3 @@ export class ManpowerController {
     return this.manpowerService.saveWeeklyDefaults(partName, dto);
   }
 }
-

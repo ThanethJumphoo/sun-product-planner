@@ -1,4 +1,5 @@
 import React from 'react';
+import { toast } from 'react-hot-toast';
 import { Drawer } from '../../../../components/shared/Drawer';
 import { useRolesUIStore } from '../stores/ui.store';
 import { RoleForm } from '../forms/RoleForm';
@@ -21,7 +22,11 @@ export function EditRoleDrawer() {
       { id: selectedRoleId, data: values },
       {
         onSuccess: () => {
+          toast.success('Role updated successfully');
           closeEditDrawer();
+        },
+        onError: (error: any) => {
+          toast.error(error?.response?.data?.message || 'Failed to update role');
         },
       }
     );

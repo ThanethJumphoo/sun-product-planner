@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { toast } from 'react-hot-toast';
 import api from '@/lib/api';
+import { confirmExternalSupplyChange } from './externalSupplyImpact';
 import { 
   Truck, Plus, Trash2, Edit2, Calendar, Scale, Layers, 
   Building2, Hash, FileSpreadsheet, AlertCircle, CheckCircle2, 
@@ -79,13 +80,16 @@ export function ExternalSupplyTable({ partName }: { partName: string }) {
   };
 
   const handleDelete = async (record: ExternalSupplyRecord) => {
-    if (!confirm(`Are you sure you want to delete ${record.quantityKg.toLocaleString()} kg of size "${record.rmSizeName}" on ${record.date}?`)) {
-      return;
-    }
+    const ok = await confirmExternalSupplyChange(
+      record.id,
+      'delete',
+      `Are you sure you want to delete ${record.quantityKg.toLocaleString()} kg of size "${record.rmSizeName}" on ${record.date}?`,
+    );
+    if (!ok) return;
 
     const toastId = toast.loading('Deleting external RM supply...');
     try {
-      await api.delete(`/api/v1/external-supply/${record.id}`);
+      await api.delete(`/api/v1/external-supply/${encodeURIComponent(record.id)}`);
       toast.dismiss(toastId);
       toast.success('Record deleted successfully.');
       fetchExternalSupplyData();

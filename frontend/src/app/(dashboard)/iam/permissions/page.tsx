@@ -3,22 +3,33 @@
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { motion } from "framer-motion";
+import { toast } from "react-hot-toast";
 import api from "@/lib/api";
 import { Button } from "@/components/ui/Button";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card";
+import { Card, CardContent } from "@/components/ui/Card";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { Save, Check } from "lucide-react";
 
 interface PermissionMatrix {
-  applicationId: number;
-  applicationName: string;
-  permissions: { id: number; action: string }[];
+  moduleName: string;
+  permissions: {
+    id: number;
+    permissionCode: string;
+    permissionName: string;
+    description?: string;
+  }[];
 }
 
 interface Role {
   id: number;
-  name: string;
+  roleCode: string;
+  roleName: string;
   permissions: { permissionId: number }[];
+}
+
+function getPermissionAction(permissionCode: string): string {
+  const parts = permissionCode.split(".");
+  return parts.length > 1 ? parts.slice(1).join(".") : permissionCode;
 }
 
 export default function PermissionsPage() {
@@ -33,18 +44,26 @@ export default function PermissionsPage() {
     queryFn: () => api.get("/api/v1/permissions/matrix").then((r) => r.data),
   });
 
-  // Fetch roles
-  const { data: roles } = useQuery<Role[]>({
-    queryKey: ["roles"],
-    queryFn: () => api.get("/api/v1/roles").then((r) => r.data),
+  // Fetch roles (backend returns { data, total, page, limit, totalPages })
+  const { data: roles = [] } = useQuery<Role[]>({
+    queryKey: ["roles-all"],
+    queryFn: () =>
+      api
+        .get("/api/v1/roles", { params: { limit: 100 } })
+        .then((r) => (Array.isArray(r.data) ? r.data : r.data?.data || [])),
   });
 
   // When a role is selected, load its current permissions
   const handleSelectRole = (roleId: number) => {
+    if (isNaN(roleId)) {
+      setSelectedRoleId(null);
+      setCheckedPermissions(new Set());
+      return;
+    }
     setSelectedRoleId(roleId);
-    const role = roles?.find((r) => r.id === roleId);
+    const role = roles.find((r) => r.id === roleId);
     if (role) {
-      setCheckedPermissions(new Set(role.permissions.map((p: any) => p.permissionId)));
+      setCheckedPermissions(new Set((role.permissions || []).map((p: any) => p.permissionId)));
     }
     setSaved(false);
   };
@@ -66,11 +85,24 @@ export default function PermissionsPage() {
         permissionIds: Array.from(checkedPermissions),
       }),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["roles-all"] });
       queryClient.invalidateQueries({ queryKey: ["roles"] });
       setSaved(true);
+      toast.success("Permissions updated successfully");
       setTimeout(() => setSaved(false), 2000);
     },
+    onError: (err: any) => {
+      toast.error(err?.response?.data?.message || "Failed to save permissions");
+    },
   });
+
+  const allActions = Array.from(
+    new Set(
+      matrix?.flatMap((mod) =>
+        mod.permissions.map((p) => getPermissionAction(p.permissionCode))
+      ) || []
+    )
+  ).sort();
 
   return (
     <div className="p-4 md:p-8 space-y-6">
@@ -88,22 +120,28 @@ export default function PermissionsPage() {
             <label className="text-sm font-medium whitespace-nowrap">Select Role:</label>
             <select
               value={selectedRoleId || ""}
-              onChange={(e) => handleSelectRole(parseInt(e.target.value))}
+              onChange={(e) => handleSelectRole(parseInt(e.target.value, 10))}
               className="h-10 rounded-lg border border-border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 flex-1 max-w-xs"
             >
               <option value="">Choose a role...</option>
-              {roles?.map((role) => (
-                <option key={role.id} value={role.id}>{role.name}</option>
+              {roles.map((role) => (
+                <option key={role.id} value={role.id}>
+                  {role.roleName} ({role.roleCode})
+                </option>
               ))}
             </select>
             {selectedRoleId && (
               <Button onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
                 {saved ? (
-                  <><Check className="w-4 h-4 mr-2 text-green-500" /> Saved!</>
+                  <>
+                    <Check className="w-4 h-4 mr-2 text-green-500" /> Saved!
+                  </>
                 ) : saveMutation.isPending ? (
                   "Saving..."
                 ) : (
-                  <><Save className="w-4 h-4 mr-2" /> Save Permissions</>
+                  <>
+                    <Save className="w-4 h-4 mr-2" /> Save Permissions
+                  </>
                 )}
               </Button>
             )}
@@ -133,44 +171,54 @@ export default function PermissionsPage() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-border bg-muted/50">
-                    <th className="text-left p-4 font-medium text-muted-foreground w-56">Application</th>
-                    {/* Collect unique actions across all apps */}
-                    {Array.from(new Set(matrix?.flatMap((app) => app.permissions.map((p) => p.action)) || []))
-                      .sort()
-                      .map((action) => (
-                        <th key={action} className="text-center p-4 font-medium text-muted-foreground">{action}</th>
-                      ))}
+                    <th className="text-left p-4 font-medium text-muted-foreground w-56">
+                      Module
+                    </th>
+                    {allActions.map((action) => (
+                      <th
+                        key={action}
+                        className="text-center p-4 font-medium text-muted-foreground"
+                      >
+                        {action}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {matrix?.map((app, i) => {
-                    const allActions = Array.from(new Set(matrix.flatMap((a) => a.permissions.map((p) => p.action)))).sort();
-                    return (
-                      <motion.tr
-                        key={app.applicationId}
-                        initial={{ opacity: 0, x: -10 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ delay: i * 0.05 }}
-                        className="border-b border-border hover:bg-muted/30 transition-colors"
-                      >
-                        <td className="p-4 font-medium">{app.applicationName}</td>
-                        {allActions.map((action) => {
-                          const perm = app.permissions.find((p) => p.action === action);
-                          if (!perm) return <td key={action} className="text-center p-4"><span className="text-muted-foreground/30">—</span></td>;
+                  {matrix?.map((mod, i) => (
+                    <motion.tr
+                      key={mod.moduleName}
+                      initial={{ opacity: 0, x: -10 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ delay: i * 0.03 }}
+                      className="border-b border-border hover:bg-muted/30 transition-colors"
+                    >
+                      <td className="p-4 font-medium">{mod.moduleName}</td>
+                      {allActions.map((action) => {
+                        const perm = mod.permissions.find(
+                          (p) => getPermissionAction(p.permissionCode) === action
+                        );
+                        if (!perm) {
                           return (
                             <td key={action} className="text-center p-4">
-                              <input
-                                type="checkbox"
-                                checked={checkedPermissions.has(perm.id)}
-                                onChange={() => togglePermission(perm.id)}
-                                className="w-4 h-4 rounded border-border text-primary focus:ring-primary/50 cursor-pointer"
-                              />
+                              <span className="text-muted-foreground/30">—</span>
                             </td>
                           );
-                        })}
-                      </motion.tr>
-                    );
-                  })}
+                        }
+                        return (
+                          <td key={action} className="text-center p-4">
+                            <input
+                              type="checkbox"
+                              checked={checkedPermissions.has(perm.id)}
+                              onChange={() => togglePermission(perm.id)}
+                              title={perm.permissionName}
+                              className="w-4 h-4 rounded border-border text-primary focus:ring-primary/50 cursor-pointer"
+                            />
+                          </td>
+                        );
+                      })}
+                    </motion.tr>
+                  ))}
                 </tbody>
               </table>
             </div>

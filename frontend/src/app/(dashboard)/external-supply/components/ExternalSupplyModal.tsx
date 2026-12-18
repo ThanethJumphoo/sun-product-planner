@@ -5,6 +5,7 @@ import { X, Truck, Calendar, Layers, Scale, Building2, Hash, FileText, CheckCirc
 import { format } from 'date-fns';
 import { toast } from 'react-hot-toast';
 import api from '@/lib/api';
+import { confirmExternalSupplyChange } from './externalSupplyImpact';
 
 interface RmSizeOption {
   id: number | null;
@@ -171,6 +172,10 @@ export function ExternalSupplyModal({
       }
     }
 
+    if (editRecord?.id && !(await confirmExternalSupplyChange(editRecord.id, 'edit'))) {
+      return;
+    }
+
     setIsSubmitting(true);
     const toastId = toast.loading(editRecord ? 'Updating External RM Supply...' : 'Saving External RM Supplies...');
     try {
@@ -178,7 +183,7 @@ export function ExternalSupplyModal({
         // Single update
         const r = rows[0];
         const sizeObj = availableSizes.find((s) => s.name === r.rmSizeName);
-        await api.put(`/api/v1/external-supply/${editRecord.id}`, {
+        await api.put(`/api/v1/external-supply/${encodeURIComponent(editRecord.id)}`, {
           date: r.date,
           rmSizeName: r.rmSizeName,
           partRmSizeId: sizeObj?.id || null,

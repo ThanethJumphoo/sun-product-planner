@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
+  BadRequestException,
 } from '@nestjs/common';
 import prisma from '../../../lib/prisma';
 
@@ -11,6 +12,7 @@ export class RolesService {
     page?: number;
     limit?: number;
     search?: string;
+    status?: string;
     sortBy?: string;
     sortOrder?: string;
   }) {
@@ -18,10 +20,27 @@ export class RolesService {
     const limit = query?.limit || 20;
     const skip = (page - 1) * limit;
 
-    const where: any = {};
+    const where: any = { deletedAt: null };
     if (query?.search) {
       where.roleName = { contains: query.search };
     }
+    if (query?.status) {
+      where.status = query.status;
+    }
+
+    const allowedSortFields = new Set([
+      'id',
+      'roleCode',
+      'roleName',
+      'status',
+      'createdAt',
+      'updatedAt',
+    ]);
+    const sortBy =
+      query?.sortBy && allowedSortFields.has(query.sortBy)
+        ? query.sortBy
+        : 'roleName';
+    const sortOrder = query?.sortOrder === 'desc' ? 'desc' : 'asc';
 
     const [data, total] = await Promise.all([
       prisma.role.findMany({
@@ -32,7 +51,7 @@ export class RolesService {
             include: { permission: true },
           },
         },
-        orderBy: { [query?.sortBy || 'roleName']: query?.sortOrder || 'asc' },
+        orderBy: { [sortBy]: sortOrder },
         skip,
         take: limit,
       }),
@@ -68,30 +87,121 @@ export class RolesService {
     return role;
   }
 
+  async getRoleUsers(id: number) {
+    const role = await this.findOne(id);
+    return role.userRoles.map((ur) => ur.user);
+  }
+
   async create(data: {
     roleCode: string;
     roleName: string;
     description?: string;
+    status?: string;
+    permissions?: number[];
   }) {
     const existing = await prisma.role.findUnique({
       where: { roleCode: data.roleCode },
     });
     if (existing) throw new ConflictException('Role code already exists');
-    return prisma.role.create({ data });
+
+    return prisma.role.create({
+      data: {
+        roleCode: data.roleCode,
+        roleName: data.roleName,
+        description: data.description,
+        status: data.status ?? 'ACTIVE',
+        ...(data.permissions && data.permissions.length > 0
+          ? {
+              permissions: {
+                create: data.permissions.map((permissionId) => ({
+                  permissionId,
+                })),
+              },
+            }
+          : {}),
+      },
+      include: {
+        permissions: { include: { permission: true } },
+      },
+    });
   }
 
   async update(
     id: number,
-    data: { roleCode?: string; roleName?: string; description?: string },
+    data: {
+      roleCode?: string;
+      roleName?: string;
+      description?: string;
+      status?: string;
+      permissions?: number[];
+    },
   ) {
-    await this.findOne(id);
+    const current = await this.findOne(id);
     if (data.roleCode) {
       const existing = await prisma.role.findFirst({
         where: { roleCode: data.roleCode, NOT: { id } },
       });
       if (existing) throw new ConflictException('Role code already taken');
     }
-    return prisma.role.update({ where: { id }, data });
+    if (current.isSystemRole && data.status && data.status !== 'ACTIVE') {
+      throw new BadRequestException('System roles cannot be deactivated');
+    }
+
+    const updateData: {
+      roleCode?: string;
+      roleName?: string;
+      description?: string;
+      status?: string;
+    } = {};
+    if (data.roleCode !== undefined) updateData.roleCode = data.roleCode;
+    if (data.roleName !== undefined) updateData.roleName = data.roleName;
+    if (data.description !== undefined) updateData.description = data.description;
+    if (data.status !== undefined) updateData.status = data.status;
+
+    return prisma.$transaction(async (tx) => {
+      if (Array.isArray(data.permissions)) {
+        await tx.rolePermission.deleteMany({ where: { roleId: id } });
+        if (data.permissions.length > 0) {
+          await tx.rolePermission.createMany({
+            data: data.permissions.map((permissionId) => ({
+              roleId: id,
+              permissionId,
+            })),
+          });
+        }
+      }
+
+      return tx.role.update({
+        where: { id },
+        data: updateData,
+        include: {
+          permissions: { include: { permission: true } },
+        },
+      });
+    });
+  }
+
+  async updateStatus(id: number, status: string) {
+    const role = await this.findOne(id);
+    if (role.isSystemRole && status !== 'ACTIVE') {
+      throw new BadRequestException('System roles cannot be deactivated');
+    }
+    return prisma.role.update({
+      where: { id },
+      data: { status },
+    });
+  }
+
+  async remove(id: number) {
+    const role = await this.findOne(id);
+    if (role.isSystemRole) {
+      throw new BadRequestException('System roles cannot be deactivated');
+    }
+    const nextStatus = role.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    return prisma.role.update({
+      where: { id },
+      data: { status: nextStatus },
+    });
   }
 
   async assignPermissions(roleId: number, permissionIds: number[]) {

@@ -21,6 +21,7 @@ export default function SimulatorSettings() {
     { code: 'RAW_MATERIAL', name: 'Raw Material' },
     { code: 'MACHINE', name: 'Machine' },
   ];
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     fetchNodeTypes();
@@ -116,6 +117,8 @@ export default function SimulatorSettings() {
       fields: fields.map((f, i) => ({ ...f, sortOrder: i + 1 })) 
     };
 
+    if (isSaving) return;
+    setIsSaving(true);
     try {
       if (editingId) {
         await api.patch(`/api/v1/simulator/node-types/${editingId}`, payload);
@@ -128,6 +131,8 @@ export default function SimulatorSettings() {
       fetchNodeTypes();
     } catch (err: any) {
       toast.error(err.response?.data?.message || 'Failed to save');
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -285,9 +290,10 @@ export default function SimulatorSettings() {
             <div className="pt-6 flex justify-end">
               <button 
                 type="submit"
-                className="px-6 py-2 bg-primary text-primary-foreground font-medium rounded-md hover:bg-primary/90"
+                disabled={isSaving}
+                className="px-6 py-2 bg-primary text-primary-foreground font-medium rounded-md hover:bg-primary/90 disabled:opacity-50"
               >
-                Save Settings
+                {isSaving ? 'Saving...' : 'Save Settings'}
               </button>
             </div>
           </form>

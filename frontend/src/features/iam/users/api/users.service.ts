@@ -57,4 +57,15 @@ export const usersService = {
       throw handleApiError(error);
     }
   },
+
+  async resetPassword(id: number, newPassword: string): Promise<ApiResponse<{ message: string }>> {
+    try {
+      const { data } = await api.post<ApiResponse<{ message: string }>>(`/api/v1/users/${id}/reset-password`, {
+        newPassword,
+      });
+      return data;
+    } catch (error) {
+      throw handleApiError(error);
+    }
+  },
 };

@@ -24,9 +24,17 @@ export class UsersService {
       where.username = { contains: query.search };
     }
 
+    const allowedSortFields = new Set([
+      'id',
+      'userCode',
+      'username',
+      'status',
+      'createdAt',
+      'updatedAt',
+    ]);
     const orderBy: any = {};
-    if (query.sortBy) {
-      orderBy[query.sortBy] = query.sortOrder || 'asc';
+    if (query.sortBy && allowedSortFields.has(query.sortBy)) {
+      orderBy[query.sortBy] = query.sortOrder === 'desc' ? 'desc' : 'asc';
     } else {
       orderBy.createdAt = 'desc';
     }
@@ -84,19 +92,18 @@ export class UsersService {
 
     const hashedPassword = await bcrypt.hash(data.password, 12);
 
-    // Extract roles from data to avoid passing it to Prisma's User create which doesn't have a 'roles' field
-    const { roles, ...userData } = data;
-
     const user = await prisma.user.create({
       data: {
-        ...userData,
+        userCode: data.userCode,
+        username: data.username,
+        status: data.status ?? 'ACTIVE',
+        authProvider: data.authProvider ?? 'LOCAL',
         password: hashedPassword,
-        ...(roles && roles.length > 0
+        ...(data.roles && data.roles.length > 0
           ? {
               userRoles: {
-                create: roles.map((r) => ({
+                create: data.roles.map((r) => ({
                   roleId: r.roleId,
-                  // Note: if user_role_scopes table exists, we map it here. For now just roleId.
                 })),
               },
             }
@@ -128,26 +135,33 @@ export class UsersService {
       if (existing) throw new ConflictException('Username already taken');
     }
 
-    const { roles, ...updateData } = data;
+    const updateData: { username?: string; status?: string } = {};
+    if (data.username !== undefined) updateData.username = data.username;
+    if (data.status !== undefined) updateData.status = data.status;
 
-    // Use transaction if we need to update roles
-    if (roles) {
-      await prisma.$transaction([
-        prisma.userRole.deleteMany({ where: { userId: id } }),
-        ...roles.map((r) =>
-          prisma.userRole.create({ data: { userId: id, roleId: r.roleId } }),
-        ),
-      ]);
-    }
+    const user = await prisma.$transaction(async (tx) => {
+      if (data.roles) {
+        await tx.userRole.deleteMany({ where: { userId: id } });
+        if (data.roles.length > 0) {
+          await tx.userRole.createMany({
+            data: data.roles.map((r) => ({ userId: id, roleId: r.roleId })),
+          });
+        }
+      }
 
-    const user = await prisma.user.update({
-      where: { id },
-      data: updateData,
-      include: {
-        userRoles: {
-          include: { role: { select: { id: true, roleName: true } } },
+      if (data.status && data.status !== 'ACTIVE') {
+        await tx.userSession.deleteMany({ where: { userId: id } });
+      }
+
+      return tx.user.update({
+        where: { id },
+        data: updateData,
+        include: {
+          userRoles: {
+            include: { role: { select: { id: true, roleName: true } } },
+          },
         },
-      },
+      });
     });
     const { password, ...result } = user;
     return result;
@@ -156,10 +170,13 @@ export class UsersService {
   async resetPassword(id: number, newPassword: string) {
     await this.findOne(id);
     const hashedPassword = await bcrypt.hash(newPassword, 12);
-    await prisma.user.update({
-      where: { id },
-      data: { password: hashedPassword },
-    });
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id },
+        data: { password: hashedPassword, passwordChangedAt: new Date() },
+      }),
+      prisma.userSession.deleteMany({ where: { userId: id } }),
+    ]);
     return { message: 'Password reset successfully' };
   }
 
@@ -175,16 +192,22 @@ export class UsersService {
     if (!isMatch) throw new ConflictException('Current password is incorrect');
 
     const hashedPassword = await bcrypt.hash(newPassword, 12);
-    await prisma.user.update({
-      where: { id: userId },
-      data: { password: hashedPassword },
-    });
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: userId },
+        data: { password: hashedPassword, passwordChangedAt: new Date() },
+      }),
+      prisma.userSession.deleteMany({ where: { userId } }),
+    ]);
     return { message: 'Password changed successfully' };
   }
 
   async disable(id: number) {
     await this.findOne(id);
-    await prisma.user.update({ where: { id }, data: { status: 'INACTIVE' } });
+    await prisma.$transaction([
+      prisma.user.update({ where: { id }, data: { status: 'INACTIVE' } }),
+      prisma.userSession.deleteMany({ where: { userId: id } }),
+    ]);
     return { message: 'User disabled successfully' };
   }
 }

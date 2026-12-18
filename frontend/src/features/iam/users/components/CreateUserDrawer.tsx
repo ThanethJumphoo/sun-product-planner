@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import { toast } from 'react-hot-toast';
 import { Drawer } from '../../../../components/shared/Drawer';
 import { UserForm } from './UserForm';
 import { useUsersUIStore } from '../stores/ui.store';
@@ -14,11 +15,10 @@ export function CreateUserDrawer() {
   const handleSubmit = async (data: CreateUserFormValues) => {
     try {
       await createUser(data);
-      // Show toast success here
+      toast.success('User created successfully');
       closeCreateDrawer();
-    } catch (error) {
-      // Handle error (form errors or toast)
-      console.error(error);
+    } catch (error: any) {
+      toast.error(error?.response?.data?.message || 'Failed to create user');
     }
   };
 

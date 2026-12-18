@@ -1,16 +1,19 @@
 import { Controller, Get, Post, Query, Param } from '@nestjs/common';
 import { ErpSaleOrderService } from './erp-sale-order.service';
+import { RequirePermissions } from '../../../core/decorators/require-permissions.decorator';
 
 @Controller('api/v1/erp/sale-orders')
 export class ErpSaleOrderController {
   constructor(private readonly erpSaleOrderService: ErpSaleOrderService) {}
 
   @Post('sync')
+  @RequirePermissions('ERP_SYNC.EDIT')
   async syncSaleOrders() {
     return this.erpSaleOrderService.syncSaleOrders();
   }
 
   @Get()
+  @RequirePermissions('ERP_SYNC.VIEW')
   async getLocalSaleOrders(@Query() query: any) {
     const {
       page,
@@ -37,6 +40,7 @@ export class ErpSaleOrderController {
   }
 
   @Get(':headerId/lines')
+  @RequirePermissions('ERP_SYNC.VIEW')
   async getSaleOrderLines(@Param('headerId') headerId: string) {
     return this.erpSaleOrderService.getSaleOrderLines(headerId);
   }

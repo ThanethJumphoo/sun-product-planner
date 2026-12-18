@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { toast } from 'react-hot-toast';
 import api from '@/lib/api';
-import { Search, Plus, Trash2, Layers, Link2, Sparkles } from 'lucide-react';
+import { Search, Plus, Trash2, Layers, Link2, Sparkles, AlertTriangle } from 'lucide-react';
 
 interface Item {
   erpItemCode: string;
@@ -51,6 +51,7 @@ export function ProductSpecForm({ partName }: { partName: string }) {
   }, [partName]);
 
   const fetchBeltGateGroups = async () => {
+    setBeltGateGroups([]);
     try {
       if (partName === 'Item Unassigned') return;
       const res = await api.get(`/api/v1/machine-sizing/belt-gate/${encodeURIComponent(partName)}`);
@@ -63,10 +64,11 @@ export function ProductSpecForm({ partName }: { partName: string }) {
   };
 
   const fetchRmSizes = async () => {
+    setRmSizes([]);
     try {
       if (partName === 'Item Unassigned') return;
-      const res = await api.get(`/api/v1/part-rm-sizes?partName=${partName}`);
-      setRmSizes(res.data);
+      const res = await api.get(`/api/v1/part-rm-sizes?partName=${encodeURIComponent(partName)}`);
+      setRmSizes(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
       console.error(err);
     }
@@ -77,7 +79,7 @@ export function ProductSpecForm({ partName }: { partName: string }) {
     setSelectedItem(null);
     setSpec(null);
     try {
-      const res = await api.get(`/api/v1/product-spec/items?partName=${partName}`);
+      const res = await api.get(`/api/v1/product-spec/items?partName=${encodeURIComponent(partName)}`);
       setItems(res.data);
     } catch (err) {
       toast.error('Failed to fetch items');
@@ -185,15 +187,20 @@ export function ProductSpecForm({ partName }: { partName: string }) {
   }, [rmSizes, spec?.erpItemCode]);
 
   const formattedPartSizes = useMemo(() => {
+    const sorted = [...rmSizes].sort((a, b) => {
+      const aMin = a.minSize != null ? Number(a.minSize) : 0;
+      const bMin = b.minSize != null ? Number(b.minSize) : 0;
+      if (aMin !== bMin) return aMin - bMin;
+      const aMax = a.maxSize != null ? Number(a.maxSize) : 0;
+      const bMax = b.maxSize != null ? Number(b.maxSize) : 0;
+      return aMax - bMax;
+    });
     const list: string[] = [];
-    rmSizes.forEach(s => {
+    sorted.forEach(s => {
       const szName = formatSizeName(s);
       if (!list.includes(szName)) list.push(szName);
     });
-    const standardSizes = ['220-240', '225-243', '260-280', '270-280', '280-300', '300-320', '300-325', '320-340', '330-340', '340-360', '360-380', 'Unsize'];
-    standardSizes.forEach(s => {
-      if (!list.includes(s)) list.push(s);
-    });
+    if (!list.includes('Unsize')) list.push('Unsize');
     return list;
   }, [rmSizes]);
 
@@ -218,7 +225,7 @@ export function ProductSpecForm({ partName }: { partName: string }) {
     if (!spec) return;
     const currentRules = spec.rmSizesJson || [];
     const nextPriority = currentRules.length > 0 ? Math.max(...currentRules.map(r => r.priority || 0)) + 1 : 1;
-    const defaultRm = formattedPartSizes[0] || '260-280';
+    const defaultRm = formattedPartSizes[0] || 'Unsize';
     setSpec({
       ...spec,
       rmSizesJson: [
@@ -517,8 +524,14 @@ export function ProductSpecForm({ partName }: { partName: string }) {
                             </td>
                           </tr>
                         ) : (
-                          (spec.rmSizesJson || []).map((rule: RmSizeRule, idx: number) => (
-                            <tr key={idx} className="hover:bg-slate-50 transition-colors">
+                          (spec.rmSizesJson || []).map((rule: RmSizeRule, idx: number) => {
+                            const isInvalidForPart =
+                              partName !== 'Item Unassigned' &&
+                              rmSizes.length > 0 &&
+                              Boolean(rule.rmSize) &&
+                              !formattedPartSizes.includes(rule.rmSize);
+                            return (
+                            <tr key={idx} className={`transition-colors ${isInvalidForPart ? 'bg-amber-50/70 hover:bg-amber-50' : 'hover:bg-slate-50'}`}>
                               <td className="py-2 px-3 text-center">
                                 <input
                                   type="number"
@@ -532,15 +545,27 @@ export function ProductSpecForm({ partName }: { partName: string }) {
                                 <select
                                   value={rule.rmSize}
                                   onChange={e => handleUpdateRmRule(idx, 'rmSize', e.target.value)}
-                                  className="w-full py-1.5 px-2.5 border border-slate-300 rounded text-slate-800 font-medium focus:ring-1 focus:ring-primary focus:outline-none bg-white"
+                                  className={`w-full py-1.5 px-2.5 border rounded text-slate-800 font-medium focus:ring-1 focus:outline-none bg-white ${
+                                    isInvalidForPart
+                                      ? 'border-amber-500 focus:ring-amber-500 text-amber-900'
+                                      : 'border-slate-300 focus:ring-primary'
+                                  }`}
                                 >
                                   {formattedPartSizes.map(sz => (
                                     <option key={sz} value={sz}>{sz}</option>
                                   ))}
                                   {!formattedPartSizes.includes(rule.rmSize) && rule.rmSize && (
-                                    <option value={rule.rmSize}>{resolveRmSize(rule.rmSize, rmSizes)}</option>
+                                    <option value={rule.rmSize}>
+                                      {resolveRmSize(rule.rmSize, rmSizes)}{isInvalidForPart ? ` (ไม่พบใน ${partName})` : ''}
+                                    </option>
                                   )}
                                 </select>
+                                {isInvalidForPart && (
+                                  <p className="mt-1 flex items-center gap-1 text-[11px] text-amber-700 font-medium">
+                                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                                    <span>ไซส์ "{rule.rmSize}" ไม่มีใน Weight Distribution ของ {partName} — กรุณาเลือกไซส์ที่ตรงกัน</span>
+                                  </p>
+                                )}
                               </td>
                               <td className="py-2 px-4 text-right">
                                 <div className="relative inline-block w-28">
@@ -567,7 +592,8 @@ export function ProductSpecForm({ partName }: { partName: string }) {
                                 </button>
                               </td>
                             </tr>
-                          ))
+                            );
+                          })
                         )}
                       </tbody>
                     </table>

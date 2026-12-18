@@ -1,6 +1,7 @@
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PassportStrategy } from '@nestjs/passport';
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { getJwtAccessSecret } from './jwt-config';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -8,15 +9,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: process.env.JWT_SECRET || 'super-secret', // Should use ConfigModule in prod
+      secretOrKey: getJwtAccessSecret(),
     });
   }
 
   async validate(payload: any) {
+    if (payload.tokenType && payload.tokenType !== 'access') {
+      throw new UnauthorizedException('Invalid token type');
+    }
     return {
       id: payload.sub,
       username: payload.username,
       roleId: payload.roleId,
+      permissions: Array.isArray(payload.permissions) ? payload.permissions : [],
     };
   }
 }

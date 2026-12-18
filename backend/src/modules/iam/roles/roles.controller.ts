@@ -2,7 +2,9 @@ import {
   Controller,
   Get,
   Post,
+  Put,
   Patch,
+  Delete,
   Body,
   Param,
   UseGuards,
@@ -25,6 +27,7 @@ export class RolesController {
     @Query()
     query: {
       search?: string;
+      status?: string;
       page?: string;
       limit?: string;
       sortBy?: string;
@@ -33,6 +36,7 @@ export class RolesController {
   ) {
     return this.rolesService.findAll({
       search: query.search,
+      status: query.status,
       page: query.page ? parseInt(query.page) : undefined,
       limit: query.limit ? parseInt(query.limit) : undefined,
       sortBy: query.sortBy,
@@ -46,12 +50,41 @@ export class RolesController {
     return this.rolesService.findOne(id);
   }
 
+  @Get(':id/users')
+  @RequirePermissions('ROLE.VIEW')
+  getRoleUsers(@Param('id', ParseIntPipe) id: number) {
+    return this.rolesService.getRoleUsers(id);
+  }
+
   @Post()
   @RequirePermissions('ROLE.CREATE')
   create(
-    @Body() body: { roleCode: string; roleName: string; description?: string },
+    @Body()
+    body: {
+      roleCode: string;
+      roleName: string;
+      description?: string;
+      status?: string;
+      permissions?: number[];
+    },
   ) {
     return this.rolesService.create(body);
+  }
+
+  @Put(':id')
+  @RequirePermissions('ROLE.EDIT')
+  replace(
+    @Param('id', ParseIntPipe) id: number,
+    @Body()
+    body: {
+      roleCode?: string;
+      roleName?: string;
+      description?: string;
+      status?: string;
+      permissions?: number[];
+    },
+  ) {
+    return this.rolesService.update(id, body);
   }
 
   @Patch(':id')
@@ -59,9 +92,30 @@ export class RolesController {
   update(
     @Param('id', ParseIntPipe) id: number,
     @Body()
-    body: { roleCode?: string; roleName?: string; description?: string },
+    body: {
+      roleCode?: string;
+      roleName?: string;
+      description?: string;
+      status?: string;
+      permissions?: number[];
+    },
   ) {
     return this.rolesService.update(id, body);
+  }
+
+  @Patch(':id/status')
+  @RequirePermissions('ROLE.EDIT')
+  updateStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { status: string },
+  ) {
+    return this.rolesService.updateStatus(id, body.status);
+  }
+
+  @Delete(':id')
+  @RequirePermissions('ROLE.EDIT')
+  remove(@Param('id', ParseIntPipe) id: number) {
+    return this.rolesService.remove(id);
   }
 
   @Post(':id/permissions')

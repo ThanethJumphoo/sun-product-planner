@@ -1,24 +1,62 @@
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { IsNumber, IsOptional, IsString } from 'class-validator';
 import prisma from '../../lib/prisma';
 import { ProductSpecService } from '../master-data/product-spec/product-spec.service';
 
 export class CreateExternalSupplyDto {
+  @IsString()
   date!: string;
+
+  @IsString()
   rmSizeName!: string;
+
+  @IsOptional()
+  @IsNumber()
   partRmSizeId?: number | null;
+
+  @IsNumber()
   quantityKg!: number;
+
+  @IsOptional()
+  @IsString()
   supplierName?: string;
+
+  @IsOptional()
+  @IsString()
   poNumber?: string;
+
+  @IsOptional()
+  @IsString()
   notes?: string;
 }
 
 export class UpdateExternalSupplyDto {
+  @IsOptional()
+  @IsString()
   date?: string;
+
+  @IsOptional()
+  @IsString()
   rmSizeName?: string;
+
+  @IsOptional()
+  @IsNumber()
   partRmSizeId?: number | null;
+
+  @IsOptional()
+  @IsNumber()
   quantityKg?: number;
+
+  @IsOptional()
+  @IsString()
   supplierName?: string;
+
+  @IsOptional()
+  @IsString()
   poNumber?: string;
+
+  @IsOptional()
+  @IsString()
   notes?: string;
 }
 
@@ -242,41 +280,111 @@ export class ExternalSupplyService {
     return { success: true, id };
   }
 
+  // Validate one row of a batch save; same rules as create/update
+  private parseBatchItem(item: any, rowNo: number) {
+    const label = `แถวที่ ${rowNo}`;
+    if (!item || typeof item !== 'object') {
+      throw new BadRequestException(`${label}: ข้อมูลไม่ถูกต้อง`);
+    }
+    const dateStr = typeof item.date === 'string' ? item.date.split('T')[0] : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || isNaN(new Date(dateStr).getTime())) {
+      throw new BadRequestException(`${label}: วันที่รับ RM ไม่ถูกต้อง`);
+    }
+    const rmSizeName = typeof item.rmSizeName === 'string' ? item.rmSizeName.trim() : '';
+    if (!rmSizeName) {
+      throw new BadRequestException(`${label}: ต้องระบุ RM Size`);
+    }
+    const qty = Number(item.quantityKg);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new BadRequestException(`${label}: จำนวนต้องมากกว่า 0 kg`);
+    }
+    const sizeId =
+      item.partRmSizeId === null || item.partRmSizeId === undefined || item.partRmSizeId === ''
+        ? null
+        : Number(item.partRmSizeId);
+    if (sizeId !== null && !Number.isInteger(sizeId)) {
+      throw new BadRequestException(`${label}: RM Size ไม่ถูกต้อง`);
+    }
+    const text = (v: any) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+    return {
+      date: new Date(dateStr),
+      partRmSizeId: sizeId,
+      rmSizeName,
+      quantityKg: qty,
+      supplierName: text(item.supplierName),
+      poNumber: text(item.poNumber),
+      notes: text(item.notes),
+    };
+  }
+
   async batchSaveSupplies(partName: string, supplies: any[]) {
+    if (!Array.isArray(supplies) || supplies.length === 0) {
+      throw new BadRequestException('ไม่มีรายการ External RM ที่จะบันทึก');
+    }
+    // Validate everything first so a bad row never leaves a half-saved batch
+    const rows = supplies.map((item, i) => ({
+      id: typeof item?.id === 'string' && !item.id.startsWith('new-') ? item.id : null,
+      data: this.parseBatchItem(item, i + 1),
+    }));
+
     return prisma.$transaction(async (tx) => {
       const results: any[] = [];
-      for (const item of supplies) {
-        if (item.id && !item.id.startsWith('new-')) {
-          const updated = await tx.externalRmSupply.update({
-            where: { id: item.id },
-            data: {
-              date: new Date(item.date),
-              partRmSizeId: item.partRmSizeId ? Number(item.partRmSizeId) : null,
-              rmSizeName: item.rmSizeName,
-              quantityKg: Number(item.quantityKg),
-              supplierName: item.supplierName?.trim() || null,
-              poNumber: item.poNumber?.trim() || null,
-              notes: item.notes?.trim() || null,
-            },
-          });
-          results.push(updated);
+      for (const row of rows) {
+        if (row.id) {
+          const existing = await tx.externalRmSupply.findUnique({ where: { id: row.id } });
+          if (!existing || existing.partName !== partName) {
+            throw new NotFoundException(`ไม่พบรายการ External RM (${row.id}) ของ Part ${partName}`);
+          }
+          results.push(await tx.externalRmSupply.update({ where: { id: row.id }, data: row.data }));
         } else {
-          const created = await tx.externalRmSupply.create({
-            data: {
-              partName,
-              date: new Date(item.date),
-              partRmSizeId: item.partRmSizeId ? Number(item.partRmSizeId) : null,
-              rmSizeName: item.rmSizeName,
-              quantityKg: Number(item.quantityKg),
-              supplierName: item.supplierName?.trim() || null,
-              poNumber: item.poNumber?.trim() || null,
-              notes: item.notes?.trim() || null,
-            },
-          });
-          results.push(created);
+          results.push(await tx.externalRmSupply.create({ data: { partName, ...row.data } }));
         }
       }
       return results;
     });
+  }
+
+  /**
+   * What already uses the External RM of this record's day, so the screen can warn
+   * before the record is edited or deleted.
+   */
+  async getSupplyImpact(id: string) {
+    const record = await prisma.externalRmSupply.findUnique({ where: { id } });
+    if (!record) {
+      throw new NotFoundException(`External RM supply record not found (${id}).`);
+    }
+    const { partName, date } = record;
+
+    const [mpsPlans, dpsExtSupplies] = await Promise.all([
+      prisma.mpsProductionTransaction.findMany({
+        where: { partName, planDate: date, rmSource: 'EXTERNAL', plannedQty: { gt: 0 } },
+        select: { plannedQty: true, isLocked: true },
+      }),
+      prisma.dpsSupplyTransaction.findMany({
+        where: { partName, planDate: date, sublot: { startsWith: 'EXT-' } },
+        select: { sublot: true },
+      }),
+    ]);
+    const extSublots = dpsExtSupplies.map((d) => d.sublot);
+    const dpsAllocations = extSublots.length
+      ? await prisma.dpsDemandTransaction.count({
+          where: { partName, planDate: date, sublot: { in: extSublots }, plannedQty: { gt: 0 } },
+        })
+      : 0;
+
+    const mpsQty = mpsPlans.reduce((sum, p) => sum + Number(p.plannedQty), 0);
+    return {
+      date: date.toISOString().split('T')[0],
+      mps: {
+        externalPlanCount: mpsPlans.length,
+        lockedCount: mpsPlans.filter((p) => p.isLocked).length,
+        plannedQty: Number(mpsQty.toFixed(2)),
+      },
+      dps: {
+        externalSublots: extSublots,
+        allocationCount: dpsAllocations,
+      },
+      hasImpact: mpsPlans.length > 0 || extSublots.length > 0,
+    };
   }
 }

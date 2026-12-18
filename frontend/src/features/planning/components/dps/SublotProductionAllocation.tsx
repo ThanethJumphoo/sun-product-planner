@@ -13,9 +13,11 @@ export default function SublotProductionAllocation({
   orders,
   allocations,
   onAllocationsChange,
+  onSaved,
   specs,
   locations = [],
-  itemLocationMap = {}
+  itemLocationMap = {},
+  readOnly = false
 }: {
   partName: string;
   sublot: string;
@@ -23,9 +25,12 @@ export default function SublotProductionAllocation({
   orders: any[];
   allocations: any[];
   onAllocationsChange: (allocations: any[]) => void;
+  onSaved?: () => void;
   specs?: any;
   locations?: string[];
   itemLocationMap?: Record<string, string>;
+  /** No DPS.EDIT permission: view only */
+  readOnly?: boolean;
 }) {
   const [rowData, setRowData] = useState<any[]>(allocations || []);
   const [selectedLocationTab, setSelectedLocationTab] = useState<string>('ALL');
@@ -76,6 +81,7 @@ export default function SublotProductionAllocation({
 
   const [colDefs] = useState<ColDef[]>([
     { field: 'soNumber', headerName: 'SO Number', sortable: true, filter: true, width: 140 },
+    { field: 'lineNumber', headerName: 'Line', sortable: true, width: 80 },
     { field: 'itemCode', headerName: 'Item Code', sortable: true, filter: true, width: 120 },
     { field: 'itemName', headerName: 'Item Desc', sortable: true, filter: true, flex: 1 },
     { 
@@ -121,6 +127,7 @@ export default function SublotProductionAllocation({
       filter: true, 
       width: 140,
       editable: (params: any) => {
+        if (readOnly) return false;
         const category = (params.data?.itemCategory || '').toLowerCase();
         return category === 'product';
       },
@@ -147,9 +154,9 @@ export default function SublotProductionAllocation({
     },
     { 
       field: 'plannedQty', 
-      headerName: 'Planned Qty', 
-      sortable: true, 
-      editable: true,
+      headerName: 'Planned Qty',
+      sortable: true,
+      editable: !readOnly,
       type: 'numericColumn',
       width: 130,
       cellClass: 'bg-yellow-50 text-primary font-bold border-yellow-200 border border-dashed text-right',
@@ -160,9 +167,10 @@ export default function SublotProductionAllocation({
       headerName: 'Action',
       width: 130,
       cellRenderer: (params: any) => {
+        if (readOnly) return <span className="text-xs text-slate-400">ดูอย่างเดียว</span>;
         return (
           <div className="flex items-center justify-center gap-2 h-full">
-            <button 
+            <button
               className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded transition-colors"
               onClick={() => {
                 const newRow = { ...params.data, id: Math.random().toString(), plannedQty: 0 };
@@ -193,6 +201,7 @@ export default function SublotProductionAllocation({
 
   const [modalColDefs] = useState<ColDef[]>([
     { field: 'soNumber', headerName: 'SO Number', sortable: true, filter: true, width: 140 },
+    { field: 'lineNumber', headerName: 'Line', sortable: true, width: 80 },
     { field: 'itemCode', headerName: 'Item Code', sortable: true, filter: true, width: 120 },
     { field: 'itemName', headerName: 'Item Name', sortable: true, filter: true, flex: 1 },
     { 
@@ -291,8 +300,9 @@ export default function SublotProductionAllocation({
       }
 
       return {
-        id: Math.random().toString(), 
+        id: Math.random().toString(),
         soNumber: o.soNumber,
+        lineNumber: o.lineNumber || '-',
         itemCode: o.itemCode,
         itemName: o.itemName,
         itemCategory: o.itemCategory || 'product',
@@ -323,15 +333,19 @@ export default function SublotProductionAllocation({
 
   const handleSaveAllocations = async () => {
     try {
-      if (rowData.length === 0) {
-        toast.error("No rows to save");
+      // Saving an empty list deletes every allocation of this sublot, so ask first
+      if (rowData.length === 0 && !window.confirm(
+        `ไม่มีรายการใน Sublot ${sublot} การบันทึกจะลบ Allocation ทั้งหมดของ Sublot นี้ ต้องการดำเนินการต่อหรือไม่?`
+      )) {
+        return;
       }
-      
+
       setIsSaving(true);
       const dateString = format(currentDate, 'yyyy-MM-dd');
       
       const payload = rowData.map(r => ({
         soNumber: r.soNumber,
+        lineNumber: r.lineNumber || '-',
         itemCode: r.itemCode,
         itemName: r.itemName,
         itemCategory: r.itemCategory || 'product',
@@ -340,11 +354,12 @@ export default function SublotProductionAllocation({
         location: r.location,
       }));
 
-      await api.post(`/api/v1/dps/${partName}/demands`, payload, {
+      await api.post(`/api/v1/dps/${encodeURIComponent(partName)}/demands`, payload, {
         params: { date: dateString, sublot }
       });
       
       toast.success(`Allocations for Sublot ${sublot} saved successfully!`);
+      onSaved?.();
     } catch (error) {
       console.error(error);
       toast.error('Failed to save allocations');
@@ -364,8 +379,8 @@ export default function SublotProductionAllocation({
               Schedule Details - {format(currentDate, 'dd MMM yyyy')} (Sublot {sublot})
             </h3>
           </div>
-          <div className="flex items-center gap-2">
-            <button 
+          {!readOnly && <div className="flex items-center gap-2">
+            <button
               onClick={handleOpenModal}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-300 text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 transition-colors shadow-2xs"
             >
@@ -379,7 +394,7 @@ export default function SublotProductionAllocation({
               <Save size={14} />
               {isSaving ? 'Saving...' : 'Save Allocation'}
             </button>
-          </div>
+          </div>}
         </div>
 
         {/* Location Filter Tabs Strip */}

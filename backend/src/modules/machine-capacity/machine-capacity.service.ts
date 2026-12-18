@@ -3,6 +3,14 @@ import {
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
+import {
+  IsArray,
+  IsNumber,
+  IsOptional,
+  IsString,
+  ValidateNested,
+} from 'class-validator';
+import { Type } from 'class-transformer';
 import prisma from '../../lib/prisma';
 import {
   startOfMonth,
@@ -11,74 +19,191 @@ import {
   format,
   parseISO,
 } from 'date-fns';
-import {
-  KNOWN_ICUT_ITEM_CODES,
-  isICutItem,
-} from '../mps/utils/icutCapacity';
+import { isICutItem } from '../mps/utils/icutCapacity';
 import { calculateToridasCapacity } from '../mps/utils/toridasCapacity';
 
 export class CreateMachineMasterDto {
+  @IsOptional()
+  @IsString()
   partName?: string;
+
+  @IsString()
   machineCode: string;
+
+  @IsString()
   machineName: string;
+
+  @IsString()
   machineType: string;
+
+  @IsOptional()
+  @IsNumber()
   machinesCount?: number;
+
+  @IsOptional()
+  @IsNumber()
   standardSpeedKgHr?: number;
+
+  @IsOptional()
+  @IsNumber()
   workingHoursPerShift?: number;
+
+  @IsOptional()
+  @IsNumber()
   shiftsCount?: number;
+
+  @IsOptional()
+  @IsNumber()
   targetUtilizationPct?: number;
+
+  @IsOptional()
   weeklyDefaults?: Record<number, number> | string;
 }
 
 export class UpdateMachineMasterDto {
+  @IsOptional()
+  @IsString()
   partName?: string;
+
+  @IsOptional()
+  @IsString()
   machineCode?: string;
+
+  @IsOptional()
+  @IsString()
   machineName?: string;
+
+  @IsOptional()
+  @IsString()
   machineType?: string;
+
+  @IsOptional()
+  @IsNumber()
   machinesCount?: number;
+
+  @IsOptional()
+  @IsNumber()
   standardSpeedKgHr?: number;
+
+  @IsOptional()
+  @IsNumber()
   workingHoursPerShift?: number;
+
+  @IsOptional()
+  @IsNumber()
   shiftsCount?: number;
+
+  @IsOptional()
+  @IsNumber()
   targetUtilizationPct?: number;
+
+  @IsOptional()
   weeklyDefaults?: Record<number, number> | string;
+
+  @IsOptional()
+  @IsNumber()
   orderIndex?: number;
 }
 
 export class SaveMachineOverrideDto {
+  @IsNumber()
   machineId: number;
+
+  @IsString()
   date: string;
+
+  @IsOptional()
+  @IsNumber()
   shiftsCount?: number;
+
+  @IsOptional()
+  @IsNumber()
   availableHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   plannedLoadKg?: number;
+
+  @IsOptional()
+  @IsString()
   notes?: string;
 }
 
 export class SaveDailyActualMachineDto {
+  @IsNumber()
   machineId: number;
+
+  @IsNumber()
   actualRunHours: number;
+
+  @IsOptional()
+  @IsNumber()
   actualOutputKg?: number;
+
+  @IsOptional()
+  @IsNumber()
   downtimeHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   downtimeBreakdownHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   downtimeChangeoverHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   downtimeCleaningHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   downtimeShortageHours?: number;
+
+  @IsOptional()
+  @IsNumber()
   downtimeOtherHours?: number;
+
+  @IsOptional()
+  @IsString()
   downtimeReason?: string;
+
+  @IsOptional()
+  @IsString()
   notes?: string;
 }
 
 export class BatchSaveActualMachineDto {
+  @IsString()
   date: string;
+
+  @IsOptional()
+  @IsString()
   shift?: string;
+
+  @IsOptional()
+  @IsString()
   recordedBy?: string;
+
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SaveDailyActualMachineDto)
   records: SaveDailyActualMachineDto[];
 }
 
+export class MachineWeeklyDefaultItemDto {
+  @IsNumber()
+  machineId: number;
+
+  @IsOptional()
+  weeklyDefaults: Record<number, number>;
+}
+
 export class SaveWeeklyDefaultsDto {
-  defaults: Array<{
-    machineId: number;
-    weeklyDefaults: Record<number, number>; // dayOfWeek 0..6 -> shiftsCount
-  }>;
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => MachineWeeklyDefaultItemDto)
+  defaults: MachineWeeklyDefaultItemDto[];
 }
 
 export interface MachineItemBreakdown {
@@ -356,21 +481,33 @@ export class MachineCapacityService {
     });
     const days = daysInterval.map((d) => format(d, 'yyyy-MM-dd'));
 
-    // 5.1 Fetch MPS Supplies and Chicken Receiving for supply-driven machines (like Toridas)
-    const [mpsSupplies, monthlyRecs, weeklyRecs] = await Promise.all([
-      prisma.mpsSupply.findMany({
-        where: {
-          partName: { in: neededParts.length > 0 ? neededParts : ['BIL'] },
-          planDate: { gte: monthStart, lte: monthEnd },
-        },
-      }),
-      prisma.monthlyChickenReceiving.findMany({
-        where: { receiveDate: { gte: monthStart, lte: monthEnd } },
-      }),
-      prisma.weeklyChickenReceiving.findMany({
-        where: { receiveDate: { gte: monthStart, lte: monthEnd } },
-      }),
-    ]);
+    // 5.1 Fetch MPS Supplies, Chicken Receiving, and Capacity Settings
+    const [mpsSupplies, monthlyRecs, weeklyRecs, capacitySettings] =
+      await Promise.all([
+        prisma.mpsSupply.findMany({
+          where: {
+            partName: { in: neededParts.length > 0 ? neededParts : ['BIL'] },
+            planDate: { gte: monthStart, lte: monthEnd },
+          },
+        }),
+        prisma.monthlyChickenReceiving.findMany({
+          where: { receiveDate: { gte: monthStart, lte: monthEnd } },
+        }),
+        prisma.weeklyChickenReceiving.findMany({
+          where: { receiveDate: { gte: monthStart, lte: monthEnd } },
+        }),
+        prisma.systemSetting.findMany({
+          where: { category: 'CAPACITY' },
+        }),
+      ]);
+
+    const capSettingMap = new Map<string, number>();
+    capacitySettings.forEach((s) => {
+      const val = Number(s.value);
+      if (!isNaN(val) && val > 0) {
+        capSettingMap.set(s.key, val);
+      }
+    });
 
     const supplyMap = new Map<string, number>();
     mpsSupplies.forEach((s) => {
@@ -385,13 +522,13 @@ export class MachineCapacityService {
       const mForDay = monthlyRecs.find(
         (m) => format(new Date(m.receiveDate), 'yyyy-MM-dd') === dStr,
       );
-      let avgWt = 2.8;
+      let avgWt = 0;
       if (wForDay.length > 0) {
         const totalCount = wForDay.reduce((sum, r) => sum + Number(r.totalCount || 0), 0);
         const totalWeight = wForDay.reduce((sum, r) => sum + Number(r.totalWeight || 0), 0);
         if (totalCount > 0) avgWt = totalWeight / totalCount;
-      } else if (mForDay) {
-        avgWt = Number(mForDay.averageWeight || 2.8);
+      } else if (mForDay && Number(mForDay.averageWeight) > 0) {
+        avgWt = Number(mForDay.averageWeight);
       }
       avgWeightMap.set(dStr, avgWt);
     });
@@ -463,7 +600,8 @@ export class MachineCapacityService {
             const speed =
               spec?.iCutSpeed && Number(spec.iCutSpeed) > 0
                 ? Number(spec.iCutSpeed)
-                : machine.standardSpeedKgHr || 500.0;
+                : capSettingMap.get('icut_default_speed_kg_h') ??
+                  (Number(machine.standardSpeedKgHr) || 0);
             const plannedQty = Number(p.plannedQty || 0);
             const hrs = speed > 0 ? plannedQty / speed : 0;
             requiredHours += hrs;
@@ -480,15 +618,29 @@ export class MachineCapacityService {
         } else if (machine.machineType === 'TORIDAS') {
           // Toridas Deboning load (Supply-driven primary deboning line)
           const offeredWeightKg = supplyMap.get(`${dStr}_${machine.partName}`) || 0;
-          const avgWeight = avgWeightMap.get(dStr) || 2.8;
+          const avgWeight = avgWeightMap.get(dStr) || 0;
 
-          if (offeredWeightKg > 0) {
+          if (offeredWeightKg > 0 && avgWeight <= 0) {
+            plannedLoadKg = 0;
+            requiredHours = 0;
+            itemBreakdowns.push({
+              itemCode: 'NO-AVG-WEIGHT',
+              itemName: 'ไม่มีข้อมูลน้ำหนักไก่เฉลี่ย (Chicken Receiving)',
+              plannedQty: Math.round(offeredWeightKg),
+              speedKgHr: 0,
+              machineHours: 0,
+            });
+          } else if (offeredWeightKg > 0) {
             const toridasCfg = {
-              speedPerMachineHr: 1500,
-              machinesPerLine: 4,
-              totalLines: machine.machinesCount || 3,
-              effectiveHoursPerShift: machine.workingHoursPerShift ? Number(machine.workingHoursPerShift) : 9.58,
-              deboningYieldPercent: 80,
+              speedPerMachineHr: capSettingMap.get('toridas_speed_pcs_hr') ?? Number(machine.standardSpeedKgHr || 0),
+              machinesPerLine: capSettingMap.get('toridas_machines_per_line'),
+              totalLines: capSettingMap.get('toridas_total_lines') ?? (machine.machinesCount || 1),
+              effectiveHoursPerShift:
+                capSettingMap.get('toridas_hours_per_shift') ??
+                (machine.workingHoursPerShift ? Number(machine.workingHoursPerShift) : undefined),
+              workersPerLine: capSettingMap.get('toridas_workers_per_line'),
+              deboningYieldPercent: capSettingMap.get('toridas_yield_percent'),
+              legQuarterRatioPercent: capSettingMap.get('toridas_leg_quarter_ratio'),
             };
             const toridasRes = calculateToridasCapacity(offeredWeightKg, avgWeight, toridasCfg, dStr);
             plannedLoadKg = Math.round(toridasRes.toridasInputKg);
@@ -496,11 +648,12 @@ export class MachineCapacityService {
             availableHours = Math.round(shiftsCount * workHours * machinesCount * 100) / 100;
             requiredHours = Math.round(((toridasRes.capacityUtilizationPct / 100) * availableHours) * 100) / 100;
 
+            const effSpeedPcsHr = (toridasCfg.speedPerMachineHr || 0) * (toridasCfg.machinesPerLine || 1);
             itemBreakdowns.push({
               itemCode: 'BIL-FEED',
               itemName: `เครื่องเลาะ Toridas (เลาะเนื้อ BL ได้ ${Math.round(toridasRes.bonelessOutputKg).toLocaleString()} กก., ${toridasRes.linesNeeded} ไลน์, ${toridasRes.shiftsNeeded} กะ)`,
               plannedQty: plannedLoadKg,
-              speedKgHr: (toridasCfg.speedPerMachineHr || 1500) * (toridasCfg.machinesPerLine || 4),
+              speedKgHr: effSpeedPcsHr,
               machineHours: requiredHours,
             });
           } else {

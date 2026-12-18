@@ -10,6 +10,7 @@ interface MpsGenerateModalProps {
   currentMonth: Date;
   plannedDemands: any[];
   calculatedSupply: Record<string, number>;
+  externalSupply?: Record<string, { total: number }>;
   partName: string;
   fetchCalendarData: () => Promise<void>;
   fetchPlannedDemands: () => Promise<void>;
@@ -25,6 +26,7 @@ export function MpsGenerateModal({
   currentMonth,
   plannedDemands,
   calculatedSupply,
+  externalSupply = {},
   partName,
   fetchCalendarData,
   fetchPlannedDemands,
@@ -36,6 +38,11 @@ export function MpsGenerateModal({
   const [isClearing, setIsClearing] = React.useState(false);
 
   if (!isOpen) return null;
+
+  // Internal (chicken) and External RM supply days are counted separately
+  const internalDays = Object.keys(calculatedSupply).filter(d => (calculatedSupply[d] || 0) > 0).length;
+  const externalDays = Object.keys(externalSupply).filter(d => (externalSupply[d]?.total || 0) > 0).length;
+  const hasSupply = Object.keys(calculatedSupply).length > 0 || externalDays > 0;
 
   const handleClearPlans = async () => {
     const hasLocks = (lockedDatesCount || 0) > 0 || (lockedPlansCount || 0) > 0;
@@ -71,7 +78,7 @@ export function MpsGenerateModal({
       toast.error('Cannot generate: No prioritized demands selected.');
       return;
     }
-    if (Object.keys(calculatedSupply).length === 0) {
+    if (!hasSupply) {
       toast.error('Cannot generate: Supply data is empty. Please generate supply first.');
       return;
     }
@@ -155,21 +162,21 @@ export function MpsGenerateModal({
             </div>
 
             {/* Supply Check */}
-            <div className={`flex items-start gap-4 p-4 rounded-xl border ${Object.keys(calculatedSupply).length > 0 ? 'bg-emerald-50/50 border-emerald-100' : 'bg-slate-50 border-slate-200'}`}>
+            <div className={`flex items-start gap-4 p-4 rounded-xl border ${hasSupply ? 'bg-emerald-50/50 border-emerald-100' : 'bg-slate-50 border-slate-200'}`}>
               <div className="mt-0.5">
-                {Object.keys(calculatedSupply).length > 0 ? (
+                {hasSupply ? (
                   <CheckCircle2 size={24} className="text-emerald-500" />
                 ) : (
                   <XCircle size={24} className="text-slate-400" />
                 )}
               </div>
               <div>
-                <h3 className={`font-semibold ${Object.keys(calculatedSupply).length > 0 ? 'text-emerald-800' : 'text-slate-700'}`}>
+                <h3 className={`font-semibold ${hasSupply ? 'text-emerald-800' : 'text-slate-700'}`}>
                   Supply Data Created
                 </h3>
-                <p className={`text-sm mt-1 ${Object.keys(calculatedSupply).length > 0 ? 'text-emerald-600' : 'text-slate-500'}`}>
-                  {Object.keys(calculatedSupply).length > 0 
-                    ? `Supply is available on ${Object.keys(calculatedSupply).length} days this month.` 
+                <p className={`text-sm mt-1 ${hasSupply ? 'text-emerald-600' : 'text-slate-500'}`}>
+                  {hasSupply
+                    ? `Internal RM: ${internalDays} days${externalDays > 0 ? ` · External RM: ${externalDays} days (ใช้ได้เฉพาะสินค้าที่เปิด Allow External RM)` : ''}`
                     : 'No supply data. Please allocate supply birds in the Supply menu.'}
                 </p>
               </div>
@@ -217,7 +224,7 @@ export function MpsGenerateModal({
             </button>
             <button 
               onClick={handleStartGeneration}
-              disabled={isGenerating || isClearing || plannedDemands.length === 0 || Object.keys(calculatedSupply).length === 0}
+              disabled={isGenerating || isClearing || plannedDemands.length === 0 || !hasSupply}
               className="px-6 py-2 bg-primary text-white font-medium rounded-lg hover:bg-primary/90 shadow-sm transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Wand2 size={18} />

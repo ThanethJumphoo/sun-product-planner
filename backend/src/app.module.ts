@@ -1,6 +1,10 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { JwtAuthGuard } from './core/guards/jwt-auth.guard';
+import { PermissionsGuard } from './core/guards/permissions.guard';
 import { AuthModule } from './modules/auth/auth.module';
 import { UsersModule } from './modules/iam/users/users.module';
 import { RolesModule } from './modules/iam/roles/roles.module';
@@ -24,11 +28,19 @@ import { ManpowerModule } from './modules/manpower/manpower.module';
 import { CacheModule } from '@nestjs/cache-manager';
 import { MpsModule } from './modules/mps/mps.module';
 import { DpsModule } from './modules/dps/dps.module';
+import { DpsBatchModule } from './modules/dps-batch/dps-batch.module';
 import { MachineSizingModule } from './modules/master-data/machine-sizing/machine-sizing.module';
 import { MachineCapacityModule } from './modules/machine-capacity/machine-capacity.module';
+import { TopbarModule } from './modules/topbar/topbar.module';
 
 @Module({
   imports: [
+    ThrottlerModule.forRoot([
+      {
+        ttl: 60000,
+        limit: 300,
+      },
+    ]),
     CacheModule.register({
       isGlobal: true,
       ttl: 60000, // 60 seconds memory cache
@@ -55,10 +67,17 @@ import { MachineCapacityModule } from './modules/machine-capacity/machine-capaci
     ManpowerModule,
     MpsModule,
     DpsModule,
+    DpsBatchModule,
     MachineSizingModule,
     MachineCapacityModule,
+    TopbarModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [
+    AppService,
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: PermissionsGuard },
+  ],
 })
 export class AppModule {}

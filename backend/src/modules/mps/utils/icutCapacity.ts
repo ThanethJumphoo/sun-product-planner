@@ -40,26 +40,9 @@ export const DEFAULT_ICUT_CONFIG: Required<ICutConfig> = {
 };
 
 /**
- * Standard known BLK item codes connected to I-CUT Machine in Master Production Flow - BL
+ * @deprecated Kept as empty set for backwards compatibility; I-Cut items are driven by ProductSpec.iCutSpeed and FlowBoard.
  */
-export const KNOWN_ICUT_ITEM_CODES = new Set([
-  '111117289',
-  '111117299',
-  '1111172B0',
-  '1111172B7',
-  '211117111',
-  '211117113',
-  '211117114',
-  '211117115',
-  '211117120',
-  '211117121',
-  '211117126',
-  '211117130',
-  '211117131',
-  '211117132',
-  '211117135',
-  '211117139',
-]);
+export const KNOWN_ICUT_ITEM_CODES = new Set<string>();
 
 /**
  * Determines whether an item goes through the I-CUT machine.
@@ -73,9 +56,6 @@ export function isICutItem(
     return true;
   }
   if (icutItemSet && icutItemSet.has(itemCode)) {
-    return true;
-  }
-  if (KNOWN_ICUT_ITEM_CODES.has(itemCode)) {
     return true;
   }
   const desc = spec?.itemDesc || spec?.productName || '';

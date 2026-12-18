@@ -9,9 +9,27 @@ import {
 } from 'date-fns';
 import prisma from '../../../lib/prisma';
 import { isICutItem } from './icutCapacity';
+import { RM_SOURCE, isExternalSource } from './rmSource';
+import { pickFlowBoardForPart } from './flowBoardLookup';
+import {
+  buildRmBuckets,
+  buildWdMatrix,
+  computeICutDailyCapacity,
+  matchBucketsForSpec,
+  prepareSpecRules,
+} from './allocationRules';
+import {
+  bucketsFromSizeKg,
+  parseSizeBreakdown,
+  scaleSizeKg,
+  SizeKg,
+} from './rmSizeMapping';
+import { isInactiveLineStatus } from '../../master-data/erp-sale-order/line-status';
 
-// Capacity constants for I-Cut: 2 machines × 2 shifts × 9.25 hrs/shift = 37.0 hrs/day
-const MAX_ICUT_HOURS_PER_DAY = 37.0;
+function toDbDateKey(dt: Date | string): string {
+  const d = dt instanceof Date ? dt : new Date(dt);
+  return d.toISOString().slice(0, 10);
+}
 
 export function isItemNode(n: any): boolean {
   if (!n) return false;
@@ -56,6 +74,51 @@ export function isMachineNode(n: any): boolean {
   );
 }
 
+/** Item codes downstream of an I-Cut machine node in the given Flow Boards. */
+export function buildICutItemSet(flowBoards: any[]): Set<string> {
+  const icutItemSet = new Set<string>();
+  for (const b of flowBoards) {
+    const nodes: any[] = b.nodes || [];
+    const edges: any[] = b.edges || [];
+    const icutNodeIds = new Set(
+      nodes
+        .filter((n) => {
+          const nm = String(n.name || '').toLowerCase();
+          return isMachineNode(n) && (nm.includes('icut') || nm.includes('i-cut'));
+        })
+        .map((n) => n.id),
+    );
+    if (icutNodeIds.size === 0) continue;
+    const adj = new Map<string, string[]>();
+    for (const e of edges) {
+      if (!adj.has(e.source)) adj.set(e.source, []);
+      adj.get(e.source)!.push(e.target);
+    }
+    const visited = new Set<string>();
+    const queue = Array.from(icutNodeIds);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (visited.has(curr)) continue;
+      visited.add(curr);
+      const node = nodes.find((n) => n.id === curr);
+      if (node && isItemNode(node)) {
+        try {
+          const d = typeof node.data === 'string' ? JSON.parse(node.data || '{}') : node.data || {};
+          if (Array.isArray(d.Items)) {
+            d.Items.forEach((it: any) => {
+              if (it.erpItemCode) icutItemSet.add(it.erpItemCode);
+            });
+          }
+        } catch {}
+      }
+      for (const nxt of adj.get(curr) || []) {
+        if (!visited.has(nxt)) queue.push(nxt);
+      }
+    }
+  }
+  return icutItemSet;
+}
+
 export async function generateAutoPlanOnServer(
   partName: string,
   currentMonthStr: string,
@@ -70,6 +133,7 @@ export async function generateAutoPlanOnServer(
   console.log('autoGeneratePlan: Fetching DB data...');
   const [
     supplies,
+    lookaheadSupplies,
     plannedDemandsDb,
     specsArr,
     chickenWeights,
@@ -82,12 +146,21 @@ export async function generateAutoPlanOnServer(
     externalSupplies,
     dateLocks,
     itemMasters,
-    inactiveHeaders,
     pastTransactions,
+    capacitySettings,
+    icutMachines,
   ] = await Promise.all([
     // getMpsSupply equivalent
     prisma.mpsSupply.findMany({
       where: { partName, planDate: { gte: monthStart, lte: monthEnd } },
+    }),
+    // next-month lookahead supplies to detect closed days immediately after monthEnd
+    prisma.mpsSupply.findMany({
+      where: {
+        partName,
+        planDate: { gt: monthEnd, lte: addDays(monthEnd, 7) },
+      },
+      select: { planDate: true, supplyWeight: true },
     }),
     // planned demands scoped to target month horizon (35-day lookback for backlog, 7-day lookahead for lead buffer)
     prisma.demandPlanLine.findMany({
@@ -152,13 +225,6 @@ export async function generateAutoPlanOnServer(
     prisma.erpItemMaster.findMany({
       select: { erpItemCode: true, erpConversionRate: true },
     }),
-    // Inactive orders (CLOSED / CANCELLED) to exclude from plan
-    prisma.erpSaleOrderHeader.findMany({
-      where: {
-        erpOrderStatus: { in: ['CLOSED', 'CANCELLED'] },
-      },
-      select: { erpOrderNumber: true },
-    }),
     // past transactions in lookback window to calculate backlog already produced
     prisma.mpsProductionTransaction.findMany({
       where: {
@@ -167,7 +233,23 @@ export async function generateAutoPlanOnServer(
       },
       select: { soNumber: true, lineNumber: true, itemCode: true, plannedQty: true },
     }),
+    // capacity settings from SystemSetting (configured via CapacitySettings UI)
+    prisma.systemSetting.findMany({
+      where: { category: 'CAPACITY' },
+    }),
+    // I-Cut machines registered in MachineMaster for this part
+    prisma.machineMaster.findMany({
+      where: { partName, machineType: 'ICUT' },
+    }),
   ]);
+
+  const { maxICutHoursPerDay, defaultICutSpeedKgH } = computeICutDailyCapacity(
+    capacitySettings,
+    icutMachines,
+  );
+
+  // Build dynamic I-Cut item set from FlowBoards (items downstream of an ICUT machine node)
+  const icutItemSet = buildICutItemSet(flowBoards as any[]);
 
   // Build lookup map for Secondary UOM conversion rate (MTL_UOM_CLASS_CONVERSIONS)
   const itemConversionMap = new Map<string, number>();
@@ -178,78 +260,36 @@ export async function generateAutoPlanOnServer(
   });
 
   // Construct wdMatrix
-  const wdMatrixRecords = chickenWeights.map((cw: any) => {
-    return {
-      chickenWeight: cw,
-      rmSizes: rmSizes.map((rm: any) => {
-        const existingDist = distributions.find(
-          (d: any) => d.chickenWeightId === cw.id && d.partRmSizeId === rm.id,
-        );
-        return {
-          rmSize: rm,
-          distributionId: existingDist?.id || null,
-          percent: existingDist?.percent || 0,
-        };
-      }),
-    };
-  });
+  const wdMatrixRecords = buildWdMatrix(chickenWeights, rmSizes, distributions);
 
   // Transform supplies to map
   const calculatedSupply: Record<string, number> = {};
+  // Child part with a size mapping: RM per size from the parent's sizes (else Weight Distribution)
+  const sizeSplitByDate: Record<string, SizeKg[]> = {};
+  supplies.forEach((s: any) => {
+    const split = parseSizeBreakdown(s.sizeBreakdown);
+    if (split) sizeSplitByDate[s.planDate.toISOString().split('T')[0]] = split;
+  });
   supplies.forEach((s) => {
     calculatedSupply[s.planDate.toISOString().split('T')[0]] = Number(
       s.supplyWeight,
     );
   });
+  const hasLookaheadSupplyData = lookaheadSupplies.length > 0;
+  const lookaheadSupplyDates = new Set(
+    lookaheadSupplies
+      .filter((s) => Number(s.supplyWeight) > 0)
+      .map((s) => s.planDate.toISOString().split('T')[0]),
+  );
 
   // Transform specs to map
   const specs: Record<string, any> = {};
   specsArr.forEach((s) => {
     specs[s.erpItemCode] = s;
-    let parsedRmSizes: any[] = [];
-    try {
-      parsedRmSizes = JSON.parse(s.rmSizesJson || '[]');
-    } catch (e) {
-      parsedRmSizes = [];
-    }
-    specs[s.erpItemCode].parsedRmSizes = parsedRmSizes;
-
-    const parsedRules: {
-      priority: number;
-      rmSize: string;
-      yieldPercent: number;
-    }[] = [];
-    let isUnsizeAllowed = parsedRmSizes.length === 0;
-    const defaultYield = s.yieldPercent || 100;
-
-    for (let idx = 0; idx < parsedRmSizes.length; idx++) {
-      const item: any = parsedRmSizes[idx];
-      if (typeof item === 'object' && item !== null) {
-        const szStr = String(item.rmSize || '').trim();
-        if (szStr === 'Unsize' || szStr === 'All' || !szStr)
-          isUnsizeAllowed = true;
-        parsedRules.push({
-          priority: Number(item.priority || idx + 1),
-          rmSize: szStr,
-          yieldPercent:
-            item.yieldPercent !== undefined
-              ? Number(item.yieldPercent)
-              : defaultYield,
-        });
-      } else {
-        const szStr = String(item).trim();
-        if (szStr === 'Unsize' || szStr === 'All') isUnsizeAllowed = true;
-        parsedRules.push({
-          priority: idx + 1,
-          rmSize: szStr,
-          yieldPercent: defaultYield,
-        });
-      }
-    }
-    parsedRules.sort((a, b) => a.priority - b.priority);
-
-    specs[s.erpItemCode].precomputedRules = parsedRules;
-    specs[s.erpItemCode].isUnsizeAllowed = isUnsizeAllowed;
+    const prepared = prepareSpecRules(s.rmSizesJson, s.yieldPercent);
+    specs[s.erpItemCode].parsedRmSizes = prepared.parsedRmSizes;
+    specs[s.erpItemCode].precomputedRules = prepared.precomputedRules;
+    specs[s.erpItemCode].isUnsizeAllowed = prepared.isUnsizeAllowed;
   });
 
   // Populate fallback specs from flowBoards for any demand items without explicit productSpec
@@ -276,6 +316,24 @@ export async function generateAutoPlanOnServer(
       } catch (e) {}
     });
   });
+
+  const candidateSoNumbers = Array.from(
+    new Set(plannedDemandsDb.map((d: any) => d.soNumber).filter(Boolean)),
+  );
+  // SQL Server takes at most 2100 parameters per query: ask in chunks
+  const inactiveHeaders: Array<{ erpOrderNumber: string }> = [];
+  const SO_CHUNK = 1000;
+  for (let i = 0; i < candidateSoNumbers.length; i += SO_CHUNK) {
+    inactiveHeaders.push(
+      ...(await prisma.erpSaleOrderHeader.findMany({
+        where: {
+          erpOrderNumber: { in: candidateSoNumbers.slice(i, i + SO_CHUNK) },
+          erpOrderStatus: { in: ['CLOSED', 'CANCELLED'] },
+        },
+        select: { erpOrderNumber: true },
+      })),
+    );
+  }
 
   const inactiveOrderNumbers = new Set(
     inactiveHeaders.map((h: any) => h.erpOrderNumber),
@@ -307,6 +365,7 @@ export async function generateAutoPlanOnServer(
         scheduleShipDate: true,
         erpLineNumber: true,
         erpItemCode: true,
+        erpLineStatus: true,
         header: {
           select: { erpOrderNumber: true },
         },
@@ -316,17 +375,23 @@ export async function generateAutoPlanOnServer(
   }
 
   const soLineMap = new Map();
+  // Lines cancelled / deleted in Oracle: their saved demand is not planned any more
+  const inactiveLineKeys = new Set<string>();
   for (const line of soLines) {
     if (line.header) {
       const lineNumStr = line.erpLineNumber || '-';
-      soLineMap.set(
-        `${line.header.erpOrderNumber}_${lineNumStr}_${line.erpItemCode}`,
-        line.scheduleShipDate,
-      );
+      const key = `${line.header.erpOrderNumber}_${lineNumStr}_${line.erpItemCode}`;
+      if (isInactiveLineStatus(line.erpLineStatus)) {
+        inactiveLineKeys.add(key);
+        continue;
+      }
+      soLineMap.set(key, line.scheduleShipDate);
     }
   }
 
-  const plannedDemands = activePlannedDemandsDb.map((d: any) => ({
+  const plannedDemands = activePlannedDemandsDb
+    .filter((d: any) => !inactiveLineKeys.has(`${d.soNumber}_${d.lineNumber}_${d.itemCode}`))
+    .map((d: any) => ({
     ...d,
     shipDate:
       soLineMap.get(`${d.soNumber}_${d.lineNumber}_${d.itemCode}`) || null,
@@ -337,7 +402,7 @@ export async function generateAutoPlanOnServer(
 
   const monthlyRecMap = new Map<string, any>();
   for (const r of monthlyRecords) {
-    monthlyRecMap.set(format(new Date(r.receiveDate), 'yyyy-MM-dd'), r);
+    monthlyRecMap.set(toDbDateKey(r.receiveDate), r);
   }
 
   const weeklyRecAggMap = new Map<
@@ -345,7 +410,7 @@ export async function generateAutoPlanOnServer(
     { count: number; totalWeight: number }
   >();
   for (const r of weeklyRecords) {
-    const key = format(new Date(r.receiveDate), 'yyyy-MM-dd');
+    const key = toDbDateKey(r.receiveDate);
     const curr = weeklyRecAggMap.get(key) || { count: 0, totalWeight: 0 };
     curr.count += Number(r.totalCount || 0);
     curr.totalWeight += Number(r.totalWeight || 0);
@@ -369,52 +434,14 @@ export async function generateAutoPlanOnServer(
       avgWeight = Number(monthlyRec.averageWeight || 0);
     }
 
-    const roundedAvgWeight = Number(Number(avgWeight).toFixed(2));
-    const row = wdMatrixRecords.find(
-      (r: any) =>
-        roundedAvgWeight >= Number(r.chickenWeight.minWeight) &&
-        roundedAvgWeight <= Number(r.chickenWeight.maxWeight),
-    );
-
-    let dayBuckets: any[] = [];
-    if (row && row.rmSizes) {
-      dayBuckets = row.rmSizes
-        .map((rmDist: any) => {
-          const rm = rmDist.rmSize;
-          const percent = Number(rmDist.percent) || 0;
-          const weight = (percent / 100) * totalWeight;
-          return {
-            id: rm.id,
-            name:
-              rm.minSize && rm.maxSize
-                ? `${rm.minSize}-${rm.maxSize}g`
-                : rm.minSize
-                  ? `>${rm.minSize}g`
-                  : rm.maxSize
-                    ? `<${rm.maxSize}g`
-                    : 'Unsize',
-            minSize: rm.minSize || 0,
-            percent,
-            remaining: weight,
-          };
-        })
-        .filter((s: any) => s.percent > 0)
-        .sort((a: any, b: any) => a.minSize - b.minSize);
-    } else if (totalWeight > 0) {
-      dayBuckets = [
-        {
-          id: 'Unsize',
-          name: 'Unsize',
-          minSize: 0,
-          percent: 100,
-          remaining: totalWeight,
-        },
-      ];
-    }
+    const daySplit = sizeSplitByDate[dateStr];
+    const dayBuckets: any[] = daySplit
+      ? bucketsFromSizeKg(scaleSizeKg(daySplit, totalWeight), rmSizes)
+      : buildRmBuckets(wdMatrixRecords, avgWeight, totalWeight);
 
     // Append External RM supplies for this day
     const dayExtSupplies = (externalSupplies || []).filter((es: any) => {
-      const esDate = format(new Date(es.date), 'yyyy-MM-dd');
+      const esDate = toDbDateKey(es.date);
       return esDate === dateStr;
     });
 
@@ -441,25 +468,27 @@ export async function generateAutoPlanOnServer(
   // 1.4 Deduct locked plans and handle Date Locks
   const lockedDateStrings = new Set<string>();
   (dateLocks || []).forEach((dl: any) => {
-    lockedDateStrings.add(format(new Date(dl.planDate), 'yyyy-MM-dd'));
+    lockedDateStrings.add(toDbDateKey(dl.planDate));
   });
 
   // Locked plans are transactions that have isLocked=true OR are on locked dates
   const lockedPlans = (monthlyPlans || []).filter(
-    (p: any) =>
-      p.isLocked ||
-      lockedDateStrings.has(format(new Date(p.planDate), 'yyyy-MM-dd')),
+    (p: any) => p.isLocked || lockedDateStrings.has(toDbDateKey(p.planDate)),
   );
 
   // Deduct locked plans' consumed RM from dailySupplyState
   for (const p of lockedPlans) {
-    const pDateStr = format(new Date(p.planDate), 'yyyy-MM-dd');
+    const pDateStr = toDbDateKey(p.planDate);
     const pSpec = specs[p.itemCode];
     if (!pSpec || pSpec.itemCategory !== 'product') continue;
 
     const pYield = pSpec.yieldPercent || 100;
     const reqRM = Number(p.plannedQty || 0) / (pYield / 100);
-    const buckets = dailySupplyState[pDateStr];
+    // Internal plans consume chicken RM, External plans consume External RM only
+    const pIsExternal = isExternalSource(p.rmSource);
+    const buckets = (dailySupplyState[pDateStr] || []).filter(
+      (b: any) => Boolean(b.isExternal) === pIsExternal,
+    );
     if (buckets && buckets.length > 0) {
       let remainingToDeduct = reqRM;
       if (
@@ -521,13 +550,7 @@ export async function generateAutoPlanOnServer(
   const machinePools: { poolId: string; yieldPercent: number }[] = [];
 
   if (flowBoards.length > 0) {
-    const board =
-      flowBoards.find(
-        (b) => b.name === `Master Production Flow - ${partName}`,
-      ) ||
-      flowBoards.find((b) => b.name?.includes(partName)) ||
-      flowBoards.find((b) => b.name === 'Master Production Flow') ||
-      flowBoards[0];
+    const board = pickFlowBoardForPart(flowBoards, partName) || flowBoards[0];
     const nodes: any[] = board?.nodes || [];
     const edges: any[] = board?.edges || [];
 
@@ -735,42 +758,34 @@ export async function generateAutoPlanOnServer(
     }
   }
 
-  // Deduct already existing monthlyPlans from dailySupplyState and shared pools
-  for (const plan of monthlyPlans) {
+  // Account for locked plans in the shared Co-/By-Product pools.
+  // - Only LOCKED plans (isLocked or on a locked date) are kept: unlocked plans of this
+  //   month are deleted and regenerated on save, so they must not consume anything here.
+  // - Their main RM was already deducted from dailySupplyState in step 1.4, so it is
+  //   not deducted again here.
+  for (const plan of lockedPlans) {
     const spec = specs[plan.itemCode];
     if (!spec) continue;
 
-    const dateStr = format(new Date(plan.planDate), 'yyyy-MM-dd');
+    const dateStr = toDbDateKey(plan.planDate);
+    const qty = Number(plan.plannedQty) || 0;
+    if (qty <= 0) continue;
 
-    if (
-      spec.itemCategory === 'product' &&
-      plan.allocatedRmSize &&
-      plan.plannedQty
-    ) {
-      const buckets = dailySupplyState[dateStr];
-      if (buckets) {
+    if (spec.itemCategory === 'product') {
+      // A locked main product still yields its co-/by-products
+      if (mainToPoolMap[plan.itemCode]) {
         const yieldPercent = spec.yieldPercent || 100;
-        const requiredRM = Number(plan.plannedQty) / (yieldPercent / 100);
-        const bucket = buckets.find(
-          (b) => b.id.toString() === plan.allocatedRmSize,
-        );
-        if (bucket) {
-          bucket.remaining = Math.max(0, bucket.remaining - requiredRM);
-
-          // Generate shared pool weights for existing plans
-          if (mainToPoolMap[plan.itemCode]) {
-            for (const gp of mainToPoolMap[plan.itemCode]) {
-              const poolWeight = requiredRM * (gp.yieldPercent / 100);
-              if (!dailyPoolSupply[dateStr]) dailyPoolSupply[dateStr] = {};
-              if (!dailyPoolSupply[dateStr][gp.poolId])
-                dailyPoolSupply[dateStr][gp.poolId] = 0;
-              dailyPoolSupply[dateStr][gp.poolId] += poolWeight;
-            }
-          }
+        const requiredRM = qty / (yieldPercent / 100);
+        for (const gp of mainToPoolMap[plan.itemCode]) {
+          const poolWeight = requiredRM * (gp.yieldPercent / 100);
+          if (!dailyPoolSupply[dateStr]) dailyPoolSupply[dateStr] = {};
+          if (!dailyPoolSupply[dateStr][gp.poolId])
+            dailyPoolSupply[dateStr][gp.poolId] = 0;
+          dailyPoolSupply[dateStr][gp.poolId] += poolWeight;
         }
       }
-    } else if (spec.itemCategory !== 'product') {
-      // Deduct existing non-product plans from the shared pool
+    } else {
+      // A locked co-/by-product plan consumes its shared pool
       const candidatePools = itemToPoolsMap[plan.itemCode] || [];
       for (const pId of candidatePools) {
         if (
@@ -779,7 +794,7 @@ export async function generateAutoPlanOnServer(
         ) {
           dailyPoolSupply[dateStr][pId] = Math.max(
             0,
-            dailyPoolSupply[dateStr][pId] - Number(plan.plannedQty),
+            dailyPoolSupply[dateStr][pId] - qty,
           );
           break;
         }
@@ -847,15 +862,17 @@ export async function generateAutoPlanOnServer(
       (monthlyPlansMap.get(key) || 0) + Number(p.plannedQty || 0),
     );
 
-    const dateStr = format(new Date(p.planDate), 'yyyy-MM-dd');
+    const dateStr = toDbDateKey(p.planDate);
     const pSpec = specs[p.itemCode];
-    if (isICutItem(p.itemCode, pSpec)) {
+    if (isICutItem(p.itemCode, pSpec, icutItemSet)) {
       const speed =
         pSpec?.iCutSpeed && Number(pSpec.iCutSpeed) > 0
           ? Number(pSpec.iCutSpeed)
-          : 500;
-      const hrs = Number(p.plannedQty || 0) / speed;
-      dailyICutHoursUsed[dateStr] = (dailyICutHoursUsed[dateStr] || 0) + hrs;
+          : defaultICutSpeedKgH;
+      if (speed > 0) {
+        const hrs = Number(p.plannedQty || 0) / speed;
+        dailyICutHoursUsed[dateStr] = (dailyICutHoursUsed[dateStr] || 0) + hrs;
+      }
     }
 
     const keyForTracker = `${dateStr}_${p.soNumber}_${lineNum || '_'}_${p.itemCode}`;
@@ -865,6 +882,40 @@ export async function generateAutoPlanOnServer(
     );
   }
   const newlyPlannedMap = new Map<string, number>();
+
+  const currentMonthNum = currentMonth.getMonth();
+  const currentYearNum = currentMonth.getFullYear();
+  const toLocalDateKey = (dt: Date): string => {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const day = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  const isActiveSupplyDay = (
+    dateObj: Date,
+    dateKey: string,
+    allowExternal: boolean,
+  ): boolean => {
+    if (
+      dateObj.getMonth() === currentMonthNum &&
+      dateObj.getFullYear() === currentYearNum
+    ) {
+      if ((calculatedSupply[dateKey] || 0) > 0) return true;
+      if (
+        allowExternal &&
+        (dailySupplyState[dateKey] || []).some((b: any) => b.isExternal)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    // Sundays are non-production days; check lookahead supplies on weekdays when available
+    if (dateObj.getDay() === 0) return false;
+    if (dateObj > monthEnd) {
+      return hasLookaheadSupplyData ? lookaheadSupplyDates.has(dateKey) : true;
+    }
+    return true;
+  };
 
   // 4. Process each demand
   for (const demand of sortedDemands) {
@@ -893,21 +944,21 @@ export async function generateAutoPlanOnServer(
       continue;
     }
 
-    const isICut = isICutItem(demand.itemCode, spec);
+    const isICut = isICutItem(demand.itemCode, spec, icutItemSet);
     const iCutSpeed =
       spec.iCutSpeed && Number(spec.iCutSpeed) > 0
         ? Number(spec.iCutSpeed)
-        : 500;
+        : defaultICutSpeedKgH;
 
     const leadMinDays = spec.leadMinDays || 1;
     let leadMaxDays = spec.leadMaxDays || 3;
 
-    // If item requires I-Cut and cutting hours needed exceed a single day's capacity (37h),
+    // If item requires I-Cut and cutting hours needed exceed a single day's configured capacity,
     // automatically extend leadMaxDays so there are sufficient production days before shipDate.
-    if (isICut && iCutSpeed > 0) {
+    if (isICut && iCutSpeed > 0 && Number.isFinite(maxICutHoursPerDay) && maxICutHoursPerDay > 0) {
       const estimatedHours = remainingPlanQty / iCutSpeed;
       const daysNeededForICut = Math.ceil(
-        estimatedHours / MAX_ICUT_HOURS_PER_DAY,
+        estimatedHours / maxICutHoursPerDay,
       );
       if (daysNeededForICut > 1) {
         leadMaxDays = Math.max(leadMaxDays, daysNeededForICut + leadMinDays);
@@ -915,21 +966,19 @@ export async function generateAutoPlanOnServer(
     }
 
     const validTargetDates: string[] = [];
-    const currentMonthNum = currentMonth.getMonth();
-    const currentYearNum = currentMonth.getFullYear();
 
-    // If order is overdue backlog (shipDate < monthStart), target earliest available unlocked dates of current month
+    // If order is overdue backlog (shipDate < monthStart), target earliest available unlocked active dates of current month
     if (shipDate < monthStart) {
       let dPtr = new Date(monthStart);
       while (
         dPtr <= monthEnd &&
         validTargetDates.length < Math.max(1, leadMaxDays)
       ) {
-        const y = dPtr.getFullYear();
-        const m = String(dPtr.getMonth() + 1).padStart(2, '0');
-        const d = String(dPtr.getDate()).padStart(2, '0');
-        const targetDateKey = `${y}-${m}-${d}`;
-        if (!lockedDateStrings.has(targetDateKey)) {
+        const targetDateKey = toLocalDateKey(dPtr);
+        if (
+          !lockedDateStrings.has(targetDateKey) &&
+          isActiveSupplyDay(dPtr, targetDateKey, Boolean(spec.isExternalRm))
+        ) {
           validTargetDates.push(targetDateKey);
         }
         dPtr.setDate(dPtr.getDate() + 1);
@@ -939,22 +988,49 @@ export async function generateAutoPlanOnServer(
       const targetEndDate = subDays(shipDate, leadMinDays);
       const currDate = new Date(targetStartDate);
       let safeguard = 0;
+      let hasActiveSupplyInWindow = false;
 
       while (currDate <= targetEndDate && safeguard < 100) {
+        const targetDateKey = toLocalDateKey(currDate);
+        if (
+          isActiveSupplyDay(
+            currDate,
+            targetDateKey,
+            Boolean(spec.isExternalRm),
+          )
+        ) {
+          hasActiveSupplyInWindow = true;
+        }
         if (
           currDate.getMonth() === currentMonthNum &&
-          currDate.getFullYear() === currentYearNum
+          currDate.getFullYear() === currentYearNum &&
+          !lockedDateStrings.has(targetDateKey)
         ) {
-          const y = currDate.getFullYear();
-          const m = String(currDate.getMonth() + 1).padStart(2, '0');
-          const d = String(currDate.getDate()).padStart(2, '0');
-          const targetDateKey = `${y}-${m}-${d}`;
-          if (!lockedDateStrings.has(targetDateKey)) {
-            validTargetDates.push(targetDateKey);
-          }
+          validTargetDates.push(targetDateKey);
         }
         currDate.setDate(currDate.getDate() + 1);
         safeguard++;
+      }
+
+      // Chilled items with leadMinDays === 1: if the entire lead window lands on Sunday
+      // or a non-receiving day with zero supply, allow stepping back 1 day (e.g. Sunday -> Saturday).
+      const isChilledLeadOne =
+        (spec.productType || '').toLowerCase() === 'chilled' &&
+        leadMinDays === 1;
+      if (isChilledLeadOne && !hasActiveSupplyInWindow) {
+        const fallbackDate = subDays(targetStartDate, 1);
+        if (
+          fallbackDate.getMonth() === currentMonthNum &&
+          fallbackDate.getFullYear() === currentYearNum
+        ) {
+          const fallbackKey = toLocalDateKey(fallbackDate);
+          if (
+            !lockedDateStrings.has(fallbackKey) &&
+            !validTargetDates.includes(fallbackKey)
+          ) {
+            validTargetDates.push(fallbackKey);
+          }
+        }
       }
     }
 
@@ -966,7 +1042,6 @@ export async function generateAutoPlanOnServer(
     const yieldPercent = spec.yieldPercent || 100;
     const requiredRM = remainingPlanQty / (yieldPercent / 100);
     const isProduct = spec.itemCategory === 'product';
-    const allowedSizes: string[] = spec.parsedRmSizes || [];
 
     let plannedAnything = false;
     const qtyPerDayForNonProduct = remainingPlanQty / validTargetDates.length;
@@ -1008,6 +1083,7 @@ export async function generateAutoPlanOnServer(
           itemCode: demand.itemCode,
           plannedQty: Number(planForToday.toFixed(2)),
           allocatedRmSize: null,
+          rmSource: RM_SOURCE.INTERNAL,
           splitIndex: nextIndex,
         });
         remainingPlanQty -= planForToday;
@@ -1019,70 +1095,18 @@ export async function generateAutoPlanOnServer(
         continue;
       }
 
-      // Use precomputed allowed size rules
-      const parsedRules: {
-        priority: number;
-        rmSize: string;
-        yieldPercent: number;
-      }[] = spec.precomputedRules || [];
-      const isUnsizeAllowed =
-        spec.isUnsizeAllowed ?? (allowedSizes.length === 0);
-
-      const matchedBucketsWithYield: {
-        bucket: any;
-        specificYield: number;
-        priority: number;
-      }[] = [];
-      for (const b of buckets) {
-        if (b.remaining <= 0) continue;
-
-        // CRITICAL REQUIREMENT:
-        // External RM can ONLY be consumed by items with Allow External RM (spec.isExternalRm === true)
-        if (b.isExternal && !spec.isExternalRm) {
-          continue;
-        }
-
-        const bNameWithoutG = b.name.replace(/g$/i, '').trim();
-        const bIdStr = String(b.id);
-
-        if (isUnsizeAllowed) {
-          matchedBucketsWithYield.push({
-            bucket: b,
-            specificYield: yieldPercent,
-            priority: 999,
-          });
-          continue;
-        }
-
-        const matchRule = parsedRules.find(
-          (r) =>
-            r.rmSize === bIdStr ||
-            r.rmSize === b.name ||
-            r.rmSize === bNameWithoutG ||
-            r.rmSize.replace(/\s+/g, '') === bNameWithoutG.replace(/\s+/g, ''),
-        );
-
-        if (matchRule) {
-          matchedBucketsWithYield.push({
-            bucket: b,
-            specificYield: matchRule.yieldPercent || yieldPercent,
-            priority: matchRule.priority,
-          });
-        }
-      }
-
-      // Sort matched buckets by rule priority (1 first, then 2...)
-      matchedBucketsWithYield.sort((a, b) => a.priority - b.priority);
+      // Use precomputed allowed size rules (sorted by rule priority, external RM restricted)
+      const matchedBucketsWithYield = matchBucketsForSpec(buckets, spec, yieldPercent);
 
       for (const item of matchedBucketsWithYield) {
         if (remainingPlanQty <= 0.01) break;
 
         // Check I-Cut machine capacity on this date
-        if (isICut) {
+        if (isICut && Number.isFinite(maxICutHoursPerDay) && iCutSpeed > 0) {
           const usedHours = dailyICutHoursUsed[dateStr] || 0;
-          const availHours = Math.max(0, MAX_ICUT_HOURS_PER_DAY - usedHours);
+          const availHours = Math.max(0, maxICutHoursPerDay - usedHours);
           if (availHours <= 0.01) {
-            // I-Cut is fully booked on this day (37.0h reached), stop taking from today
+            // I-Cut is fully booked on this day, stop taking from today
             break;
           }
         }
@@ -1093,9 +1117,9 @@ export async function generateAutoPlanOnServer(
         const reqForRemaining = remainingPlanQty / (currentYield / 100);
 
         let maxRmByICut = Infinity;
-        if (isICut) {
+        if (isICut && Number.isFinite(maxICutHoursPerDay) && iCutSpeed > 0) {
           const usedHours = dailyICutHoursUsed[dateStr] || 0;
-          const availHours = Math.max(0, MAX_ICUT_HOURS_PER_DAY - usedHours);
+          const availHours = Math.max(0, maxICutHoursPerDay - usedHours);
           const maxKgByICut = availHours * iCutSpeed;
           maxRmByICut = maxKgByICut / (currentYield / 100);
         }
@@ -1147,6 +1171,7 @@ export async function generateAutoPlanOnServer(
           itemCode: demand.itemCode,
           plannedQty: qtyFinal,
           allocatedRmSize: bucket.id.toString(),
+          rmSource: bucket.isExternal ? RM_SOURCE.EXTERNAL : RM_SOURCE.INTERNAL,
           splitIndex: nextIndex,
         });
 
