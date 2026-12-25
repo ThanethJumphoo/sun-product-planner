@@ -21,6 +21,27 @@ describe('MPS Capacity & Auto-Generate Logic', () => {
   });
 
   describe('calculateToridasCapacity', () => {
+    it('settings that are not configured (undefined) keep the defaults instead of giving NaN', () => {
+      const withUndefined = calculateToridasCapacity(
+        5000,
+        2.5,
+        {
+          speedPerMachineHr: 1500,
+          machinesPerLine: undefined,
+          totalLines: 3,
+          effectiveHoursPerShift: 9.58,
+          workersPerLine: undefined,
+          deboningYieldPercent: undefined,
+          legQuarterRatioPercent: undefined,
+        },
+        '2026-12-02',
+      );
+      const defaults = calculateToridasCapacity(5000, 2.5, {}, '2026-12-02');
+      expect(Number.isFinite(withUndefined.toridasInputKg)).toBe(true);
+      expect(withUndefined.toridasInputKg).toBeGreaterThan(0);
+      expect(withUndefined).toEqual(defaults);
+    });
+
     it('does not fallback to 2.8 when avgWeightKg is missing (0)', () => {
       const result = calculateToridasCapacity(5000, 0, {}, '2026-10-01');
       expect(result.missingAvgWeight).toBe(true);

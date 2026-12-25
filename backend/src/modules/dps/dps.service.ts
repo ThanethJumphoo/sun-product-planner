@@ -4,6 +4,13 @@ import { MpsService } from '../mps/mps.service';
 import { calculateToridasCapacity } from '../mps/utils/toridasCapacity';
 import { isICutItem } from '../mps/utils/icutCapacity';
 import { buildICutItemSet } from '../mps/utils/autoGeneratePlan';
+import { pickFlowBoardForPart } from '../mps/utils/flowBoardLookup';
+import {
+  buildPoolMaps,
+  loadOutputRules,
+  machineWideItems,
+  resolveBoardOutputs,
+} from '../master-data/product-spec/outputRules';
 import {
   bucketsFromSizeKg,
   ChildSizeMapping,
@@ -584,6 +591,44 @@ export class DpsService {
       spec.iCutSpeed && Number(spec.iCutSpeed) > 0 ? Number(spec.iCutSpeed) : defaultICutSpeedKgH;
     const hasICutLimit = Number.isFinite(maxICutHoursPerDay);
 
+    // Co-/By-product pools per sublot: RM used by main products x % (Flow Board + Product Spec).
+    // Items with no pool, or yielded by a machine without main products (Toridas), are split
+    // proportionally as before.
+    const board = flowBoards.length > 0
+      ? pickFlowBoardForPart(flowBoards as any[], partName) || flowBoards[0]
+      : null;
+    const boardOutputs = resolveBoardOutputs(
+      (board as any)?.nodes || [],
+      (board as any)?.edges || [],
+      board ? await loadOutputRules() : [],
+    );
+    const poolMaps = buildPoolMaps(boardOutputs);
+    const wideItems = machineWideItems(boardOutputs);
+    const pools: Record<string, Record<string, number>> = {};
+    const addToPools = (sublot: string, mainItemCode: string, rmUsed: number) => {
+      if (!(rmUsed > 0)) return;
+      for (const p of poolMaps.mainToPools[mainItemCode] || []) {
+        const sp = (pools[sublot] ||= {});
+        sp[p.poolId] = (sp[p.poolId] || 0) + rmUsed * (p.yieldPercent / 100);
+      }
+    };
+    // Takes up to qty from the item's pools in the sublot (largest pool first); returns what it took
+    const takeFromPools = (sublot: string, itemCode: string, qty: number) => {
+      let left = qty;
+      const sp = (pools[sublot] ||= {});
+      const keys = [...(poolMaps.itemToPools[itemCode] || [])].sort((a, b) => (sp[b] || 0) - (sp[a] || 0));
+      for (const k of keys) {
+        if (left <= 0.0001) break;
+        const take = Math.min(left, sp[k] || 0);
+        if (take <= 0) continue;
+        sp[k] -= take;
+        left -= take;
+      }
+      return qty - left;
+    };
+    const isPoolLimited = (itemCode: string) =>
+      (poolMaps.itemToPools[itemCode] || []).length > 0 && !wideItems.has(itemCode);
+
     // RM buckets per sublot
     const wdMatrix = buildWdMatrix(chickenWeights, rmSizes, distributions);
     const isExternalSublot = (sublot: string) => sublot.startsWith('EXT-');
@@ -678,6 +723,7 @@ export class DpsService {
     const dailyICutHoursUsed = { value: 0 };
     const payloads: Record<string, any[]> = {};
     const unmatchedRmUsed: Record<string, number> = {};
+    const existingCoBy: Array<{ sublot: string; itemCode: string; qty: number }> = [];
 
     // 1. Keep existing allocations, deduct their RM and I-Cut hours
     for (const s of supplies) {
@@ -699,22 +745,32 @@ export class DpsService {
         existingRows.push({ soNumber: a.soNumber, lineNumber, itemCode: a.itemCode, qty });
 
         const spec = getSpec(a.itemCode);
-        if (categoryOf(a) !== 'product') continue;
+        if (categoryOf(a) !== 'product') {
+          existingCoBy.push({ sublot: s.sublot, itemCode: a.itemCode, qty });
+          continue;
+        }
         if (isICutItem(a.itemCode, spec, icutItemSet) && iCutSpeedOf(spec) > 0) {
           dailyICutHoursUsed.value += qty / iCutSpeedOf(spec);
         }
         const specYield = spec.yieldPercent || 100;
         const bucket = findBucket(s.sublot, rmSize);
+        let rmUsedForPools = qty / (specYield / 100);
         if (bucket && bucket.remaining > 0) {
           const match = matchBucketsForSpec([bucket], { ...spec, isExternalRm: true }, specYield)[0];
           const usedRm = qty / ((match?.specificYield || specYield) / 100);
+          rmUsedForPools = usedRm;
           bucket.remaining -= Math.min(bucket.remaining, usedRm);
         } else if (!bucket) {
           // Size not in this sublot (e.g. Unsize/manual): still uses RM; taken from the sublot's
           // remaining sizes when the leftover is computed
           unmatchedRmUsed[s.sublot] = (unmatchedRmUsed[s.sublot] || 0) + qty / (specYield / 100);
         }
+        addToPools(s.sublot, a.itemCode, rmUsedForPools);
       }
+    }
+    // Co-/By-products already allocated use their pool first
+    for (const c of existingCoBy) {
+      if (isPoolLimited(c.itemCode)) takeFromPools(c.sublot, c.itemCode, c.qty);
     }
 
     if (mode === 'leftoverOnly') {
@@ -769,8 +825,28 @@ export class DpsService {
       const sublotsForSplit = eligible.length > 0 ? eligible : supplies;
 
       if (categoryOf(order) !== 'product') {
-        // Co-product / By-product: proportional split without consuming RM (unchanged)
-        splitProportionally(order, remainingQty, sublotsForSplit, '-');
+        if (!isPoolLimited(order.itemCode)) {
+          // Not yielded by a main product on the board: proportional split without consuming RM
+          splitProportionally(order, remainingQty, sublotsForSplit, '-');
+          continue;
+        }
+        // Co-/By-product: only what the main products allocated in each sublot yield
+        for (const s of supplies) {
+          if (remainingQty <= 0.01) break;
+          const taken = Number(takeFromPools(s.sublot, order.itemCode, remainingQty).toFixed(2));
+          if (taken <= 0.01) continue;
+          payloads[s.sublot].push({ ...this.toPayloadOrder(order), plannedQty: taken, allocatedRmSize: '-' });
+          newRows++;
+          remainingQty -= taken;
+        }
+        if (remainingQty > 0.01) {
+          shortages.push({
+            soNumber: order.soNumber,
+            lineNumber: order.lineNumber || '-',
+            itemCode: order.itemCode,
+            shortQty: Number(remainingQty.toFixed(2)),
+          });
+        }
         continue;
       }
 
@@ -811,6 +887,7 @@ export class DpsService {
         c.bucket.remaining -= actualRmUsed;
         remainingQty -= qtyProduced;
         if (isICut && iCutSpeed > 0) dailyICutHoursUsed.value += qtyProduced / iCutSpeed;
+        addToPools(c.sublot, order.itemCode, actualRmUsed);
 
         payloads[c.sublot].push({
           ...this.toPayloadOrder(order),

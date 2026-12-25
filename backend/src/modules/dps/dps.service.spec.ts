@@ -260,6 +260,64 @@ describe('DpsService.autoAllocate', () => {
     expect(all.filter((r) => r.lineNumber === '2').reduce((s, r) => s + Number(r.plannedQty), 0)).toBe(200);
     expect(all.every((r) => r.allocatedRmSize === '10')).toBe(true);
   });
+  describe('co-/by-products', () => {
+    // Process P1 -> RM -> main A; P1 -coproduct-> RM เศษ (10%) -> X
+    const board = {
+      id: 1,
+      name: 'Master Production Flow - BIL',
+      nodes: [
+        { id: 'P1', name: 'Process 1', nodeType: { typeCode: 'PROCESS' }, data: JSON.stringify({ Process: 1 }) },
+        { id: 'RM1', name: 'RM', nodeType: { typeCode: 'RM' }, data: '{}' },
+        { id: 'IA', name: 'A', nodeType: { typeCode: 'ITEM' }, data: JSON.stringify({ itemCategory: 'product', Items: [{ erpItemCode: 'A' }] }) },
+        { id: 'SCRAP', name: 'เศษ', nodeType: { typeCode: 'RM' }, data: JSON.stringify({ 'Yield Percent': 10 }) },
+        { id: 'IX', name: 'X', nodeType: { typeCode: 'ITEM' }, data: JSON.stringify({ itemCategory: 'coproduct', Items: [{ erpItemCode: 'X' }] }) },
+      ],
+      edges: [
+        { source: 'P1', target: 'RM1', sourceHandle: 'product' },
+        { source: 'RM1', target: 'IA' },
+        { source: 'P1', target: 'SCRAP', sourceHandle: 'coproduct' },
+        { source: 'SCRAP', target: 'IX' },
+      ],
+    };
+    const setup = (rules: any[] = []) => {
+      mockDay({ spec: { yieldPercent: 100, rmSizesJson: '[]' } });
+      jest.spyOn(prisma.flowBoard, 'findMany').mockResolvedValue([board] as any);
+      jest.spyOn(prisma.productOutputRule, 'findMany').mockResolvedValue(rules);
+      jest.spyOn(prisma.dpsDemandTransaction, 'findMany').mockImplementation(((args: any) =>
+        Promise.resolve(
+          args.where.sublot === 'GLOBAL'
+            ? [
+                { soNumber: 'SO1', itemCode: 'A', itemName: 'A', itemCategory: 'product', plannedQty: 900, sublot: 'GLOBAL' },
+                { soNumber: 'SO2', itemCode: 'X', itemName: 'X', itemCategory: 'coproduct', plannedQty: 200, sublot: 'GLOBAL' },
+              ]
+            : [],
+        )) as any);
+    };
+    const xRows = () =>
+      Object.entries(created).flatMap(([sublot, list]) =>
+        list.filter((r) => r.itemCode === 'X').map((r) => [sublot, Number(r.plannedQty)]),
+      );
+
+    it('allocates only what the main product yields in the sublot (Flow Board %)', async () => {
+      setup();
+      const res: any = await service.autoAllocate('BIL', '2026-11-24');
+      // A uses 900 kg RM of sublot 1 -> X = 90 kg there, nothing in sublot 2
+      expect(xRows()).toEqual([['1', 90]]);
+      expect(res.shortages).toEqual([expect.objectContaining({ itemCode: 'X', shortQty: 110 })]);
+    });
+
+    it('uses the % set in Product Spec', async () => {
+      setup([
+        {
+          mainItemCode: 'A', sourceNodeId: 'P1', rmNodeId: 'SCRAP', rmName: 'เศษ', outputType: 'coproduct',
+          yieldPercent: 20, itemCodesJson: null, isRemoved: false,
+        },
+      ]);
+      const res: any = await service.autoAllocate('BIL', '2026-11-24');
+      expect(xRows()).toEqual([['1', 180]]);
+      expect(res.shortages).toEqual([expect.objectContaining({ itemCode: 'X', shortQty: 20 })]);
+    });
+  });
 });
 
 describe('DpsService.getMpsSyncStatus (D9)', () => {

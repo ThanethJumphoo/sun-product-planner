@@ -15,21 +15,6 @@ const isRmNode = (n: any) => {
   return code === 'RM' || code === 'RAW_MATERIAL' || n.nodeTypeId === 2002 || n.nodeTypeId === 2001;
 };
 
-const isProcessOrMachineNode = (n: any) => {
-  if (!n) return false;
-  const code = n.nodeType?.typeCode || n.data?.nodeTypeCode;
-  return (
-    code === 'PROCESS' ||
-    code === 'MACHINE' ||
-    n.nodeTypeId === 1004 ||
-    n.nodeTypeId === 1001 ||
-    n.nodeTypeId === 2004 ||
-    n.nodeTypeId === 1003 ||
-    n.name?.toLowerCase().includes('machine') ||
-    n.name?.toLowerCase().includes('icut')
-  );
-};
-
 function OutputsSummaryPanelComponent({ 
   selectedDate, 
   partName, 
@@ -43,6 +28,8 @@ function OutputsSummaryPanelComponent({
   const usesSublotToridas = toridasByProducts !== undefined;
   const [isLoading, setIsLoading] = useState(false);
   const [boardData, setBoardData] = useState<any>(null);
+  // Co-/By-products of each main product: Flow Board + Product Spec changes (from the backend)
+  const [partOutputs, setPartOutputs] = useState<any>(null);
   const [internalToridasMetrics, setInternalToridasMetrics] = useState<any>(null);
 
   useEffect(() => {
@@ -74,7 +61,18 @@ function OutputsSummaryPanelComponent({
       }
     };
 
+    const fetchPartOutputs = async () => {
+      try {
+        const res = await api.get(`/api/v1/product-spec/outputs/part/${encodeURIComponent(partName)}`);
+        setPartOutputs(res.data || null);
+      } catch (error) {
+        console.error("Failed to fetch co/by-product settings:", error);
+        setPartOutputs(null);
+      }
+    };
+
     fetchBoard();
+    fetchPartOutputs();
   }, [partName]);
 
   // Fetch Toridas metrics for BIL if not passed as prop
@@ -113,125 +111,41 @@ function OutputsSummaryPanelComponent({
     const edges = boardData?.edges || [];
 
     // Helper functions to trace paths
-    const findIncomingEdges = (targetId: string) => edges.filter((e: any) => e.target === targetId);
     const findOutgoingEdges = (sourceId: string) => edges.filter((e: any) => e.source === sourceId);
 
     const generatedOutputs: { [key: string]: { name: string; type: string; totalWeight: number; usedWeight?: number; linkedItems?: any[] } } = {};
 
-    // 1. Trace through flow board from product daily plans (e.g. for Fillet, BIL Processes)
-    if (boardData && dailyPlans && dailyPlans.length > 0) {
+    // 1. Co-/By-products of the main product plans: RM used x % (Flow Board + Product Spec)
+    const byMain = partOutputs?.byMain || {};
+    const itemDescs = partOutputs?.itemDescs || {};
+    if (dailyPlans && dailyPlans.length > 0) {
       for (const plan of dailyPlans) {
-        const itemCode = plan.itemCode;
-        
-        // Calculate Required RM for this plan
-        const spec = specs?.[itemCode];
+        const outs: any[] = byMain[plan.itemCode] || [];
+        if (outs.length === 0) continue;
+
+        const spec = specs?.[plan.itemCode];
         const yieldPercent = spec?.yieldPercent || 100;
         const requiredRM = Number((Number(plan.plannedQty) / (yieldPercent / 100)).toFixed(2));
-
         if (requiredRM <= 0) continue;
 
-        // 1. Find ITEM node that contains this itemCode as "product"
-        const itemNodes = nodes.filter((n: any) => {
-          if (!isItemNode(n)) return false;
-          try {
-            const data = JSON.parse(n.data || '{}');
-            if (data.itemCategory !== 'product') return false;
-            return data.Items?.some((i: any) => i.erpItemCode === itemCode);
-          } catch (e) {
-            return false;
+        for (const o of outs) {
+          const rmName = o.rmName;
+          if (!generatedOutputs[rmName]) {
+            generatedOutputs[rmName] = {
+              name: rmName,
+              type: o.outputType === 'coproduct' ? 'Co-Product' : 'By-Product',
+              totalWeight: 0,
+              linkedItems: []
+            };
           }
-        });
-
-        let chosenProcessNode: any = null;
-        let minProcessNumber = 999999;
-
-        // 2. Trace back to find Process node(s)
-        for (const itemNode of itemNodes) {
-          const itemIncoming = findIncomingEdges(itemNode.id);
-          for (const edge1 of itemIncoming) {
-            const rmNode = nodes.find((n: any) => n.id === edge1.source);
-            if (rmNode && isRmNode(rmNode)) { // RM node
-              const rmIncoming = findIncomingEdges(rmNode.id);
-              for (const edge2 of rmIncoming) {
-                const processNode = nodes.find((n: any) => n.id === edge2.source);
-                const isProcessOrMachine = processNode && isProcessOrMachineNode(processNode);
-                if (isProcessOrMachine) {
-                  try {
-                    const pData = JSON.parse(processNode.data || '{}');
-                    const pNum = Number(pData.Process) || 999;
-                    if (pNum < minProcessNumber) {
-                      minProcessNumber = pNum;
-                      chosenProcessNode = processNode;
-                    }
-                  } catch (e) {}
-                }
-              }
+          const linked = generatedOutputs[rmName].linkedItems || [];
+          for (const code of o.items || []) {
+            if (!linked.some((i: any) => i.itemCode === code)) {
+              linked.push({ itemCode: code, itemDesc: itemDescs[code] || '' });
             }
           }
-        }
-
-        if (!chosenProcessNode) continue;
-
-        // 3. Find Co-products and By-products generated from chosenProcessNode
-        const processOutgoing = findOutgoingEdges(chosenProcessNode.id);
-        
-        for (const outEdge of processOutgoing) {
-          if (outEdge.sourceHandle === 'coproduct' || outEdge.sourceHandle === 'byproduct') {
-            const targetRmNode = nodes.find((n: any) => n.id === outEdge.target);
-            if (targetRmNode) {
-              let rmYieldPercent = 0;
-              try {
-                const rmData = JSON.parse(targetRmNode.data || '{}');
-                rmYieldPercent = Number(rmData['Yield Percent']) || 0;
-              } catch (e) {}
-
-              if (rmYieldPercent > 0) {
-                const generatedWeight = requiredRM * (rmYieldPercent / 100);
-                const rmName = targetRmNode.name;
-                
-                if (!generatedOutputs[rmName]) {
-                  generatedOutputs[rmName] = {
-                    name: rmName,
-                    type: outEdge.sourceHandle === 'coproduct' ? 'Co-Product' : 'By-Product',
-                    totalWeight: 0,
-                    linkedItems: []
-                  };
-                }
-
-                // Find linked items by tracing outgoing edges from the RM node
-                const rmOutgoing = findOutgoingEdges(targetRmNode.id);
-                const linkedItemNodes = rmOutgoing
-                  .map((e: any) => nodes.find((n: any) => n.id === e.target))
-                  .filter((n: any) => n && isItemNode(n));
-                
-                const existingLinked = generatedOutputs[rmName].linkedItems || [];
-                const itemsMap = new Map();
-                existingLinked.forEach((item: any) => {
-                  const code = String(item.itemCode || '').trim();
-                  if (code) itemsMap.set(code, item);
-                });
-
-                for (const iNode of linkedItemNodes) {
-                  try {
-                    const iData = JSON.parse(iNode.data || '{}');
-                    if (iData.Items && Array.isArray(iData.Items)) {
-                      for (const item of iData.Items) {
-                        const code = String(item.erpItemCode || '').trim();
-                        if (code && !itemsMap.has(code)) {
-                          itemsMap.set(code, {
-                            itemCode: code,
-                            itemDesc: item.erpItemDesc
-                          });
-                        }
-                      }
-                    }
-                  } catch (e) {}
-                }
-                generatedOutputs[rmName].linkedItems = Array.from(itemsMap.values());
-                generatedOutputs[rmName].totalWeight += generatedWeight;
-              }
-            }
-          }
+          generatedOutputs[rmName].linkedItems = linked;
+          generatedOutputs[rmName].totalWeight += requiredRM * (Number(o.yieldPercent) / 100);
         }
       }
     }
@@ -415,7 +329,7 @@ function OutputsSummaryPanelComponent({
       usedWeight: out.usedWeight || 0,
       remainingWeight: out.totalWeight - (out.usedWeight || 0)
     })).sort((a: any, b: any) => b.totalWeight - a.totalWeight);
-  }, [boardData, dailyPlans, specs, toridasBps, selectedDate]);
+  }, [boardData, partOutputs, dailyPlans, specs, toridasBps, selectedDate]);
 
   if (!selectedDate) {
     return null;

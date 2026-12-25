@@ -25,53 +25,19 @@ import {
   SizeKg,
 } from './rmSizeMapping';
 import { isInactiveLineStatus } from '../../master-data/erp-sale-order/line-status';
+import { isItemNode, isRmNode, isProcessNode, isMachineNode } from './flowNodes';
+import {
+  buildPoolMaps,
+  loadOutputRules,
+  OutputRuleRow,
+  resolveBoardOutputs,
+} from '../../master-data/product-spec/outputRules';
+
+export { isItemNode, isRmNode, isProcessNode, isMachineNode };
 
 function toDbDateKey(dt: Date | string): string {
   const d = dt instanceof Date ? dt : new Date(dt);
   return d.toISOString().slice(0, 10);
-}
-
-export function isItemNode(n: any): boolean {
-  if (!n) return false;
-  const code = (n.nodeType?.typeCode || n.data?.nodeTypeCode || '').toUpperCase();
-  return code === 'ITEM' || code === 'PRODUCT' || n.nodeTypeId === 3002 || n.nodeTypeId === 3001;
-}
-
-export function isRmNode(n: any): boolean {
-  if (!n) return false;
-  const code = (n.nodeType?.typeCode || n.data?.nodeTypeCode || '').toUpperCase();
-  return (
-    code === 'RM' ||
-    code === 'RAW_MATERIAL' ||
-    code === 'MATERIAL' ||
-    n.nodeTypeId === 2002 ||
-    n.nodeTypeId === 2001
-  );
-}
-
-export function isProcessNode(n: any): boolean {
-  if (!n) return false;
-  const code = (n.nodeType?.typeCode || n.data?.nodeTypeCode || '').toUpperCase();
-  return (
-    code === 'PROCESS' ||
-    code === 'OPERATION' ||
-    n.nodeTypeId === 1004 ||
-    n.nodeTypeId === 1001
-  );
-}
-
-export function isMachineNode(n: any): boolean {
-  if (!n) return false;
-  const code = (n.nodeType?.typeCode || n.data?.nodeTypeCode || '').toUpperCase();
-  return (
-    code === 'MACHINE' ||
-    code === 'EQUIPMENT' ||
-    n.nodeTypeId === 1003 ||
-    n.nodeTypeId === 2004 ||
-    n.name?.toLowerCase().includes('machine') ||
-    n.name?.toLowerCase().includes('icut') ||
-    n.name?.toLowerCase().includes('toridas')
-  );
 }
 
 /** Item codes downstream of an I-Cut machine node in the given Flow Boards. */
@@ -529,221 +495,20 @@ export async function generateAutoPlanOnServer(
     }
   }
 
-  // 1.5 Build Co-Product & By-Product Shared Pools from FlowBoard
-  // We pool capacity per RM Output Node (poolId) so multiple itemCodes attached to the same output share physical capacity.
-  const rmPools: Record<
-    string,
-    {
-      id: string;
-      name: string;
-      yieldPercent: number;
-      type: string;
-      itemCodes: Set<string>;
-    }
-  > = {};
-  const itemToPoolsMap: Record<string, string[]> = {};
-  const mainToPoolMap: Record<
-    string,
-    { poolId: string; yieldPercent: number }[]
-  > = {};
-
-  const machinePools: { poolId: string; yieldPercent: number }[] = [];
-
-  if (flowBoards.length > 0) {
-    const board = pickFlowBoardForPart(flowBoards, partName) || flowBoards[0];
-    const nodes: any[] = board?.nodes || [];
-    const edges: any[] = board?.edges || [];
-
-    // Pre-index nodes, parsed data, and edge adjacencies for O(1) traversal
-    const nodeMap = new Map<string, any>();
-    const nodeDataMap = new Map<string, any>();
-    for (const n of nodes) {
-      nodeMap.set(n.id, n);
-      try {
-        nodeDataMap.set(
-          n.id,
-          n.data
-            ? typeof n.data === 'string'
-              ? JSON.parse(n.data)
-              : n.data
-            : {},
-        );
-      } catch {
-        nodeDataMap.set(n.id, {});
-      }
-    }
-
-    const incomingEdgesMap = new Map<string, any[]>();
-    const outgoingEdgesMap = new Map<string, any[]>();
-    for (const e of edges) {
-      if (!incomingEdgesMap.has(e.target)) incomingEdgesMap.set(e.target, []);
-      incomingEdgesMap.get(e.target)!.push(e);
-
-      if (!outgoingEdgesMap.has(e.source)) outgoingEdgesMap.set(e.source, []);
-      outgoingEdgesMap.get(e.source)!.push(e);
-    }
-
-    const findIncomingEdges = (nodeId: string) =>
-      incomingEdgesMap.get(nodeId) || [];
-    const findOutgoingEdges = (nodeId: string) =>
-      outgoingEdgesMap.get(nodeId) || [];
-
-    const itemNodes = nodes.filter((n: any) => isItemNode(n));
-    for (const itemNode of itemNodes) {
-      const data = nodeDataMap.get(itemNode.id) || {};
-      if (data.itemCategory !== 'product') continue;
-
-      let chosenProcessNode: any = null;
-      let minProcessNumber = 999999;
-
-      for (const edge1 of findIncomingEdges(itemNode.id)) {
-        const rmNode = nodeMap.get(edge1.source);
-        if (rmNode && isRmNode(rmNode)) {
-          for (const edge2 of findIncomingEdges(rmNode.id)) {
-            const processNode = nodeMap.get(edge2.source);
-            if (processNode && isProcessNode(processNode)) {
-              const pData = nodeDataMap.get(processNode.id) || {};
-              const pNum = Number(pData.Process) || 999;
-              if (pNum < minProcessNumber) {
-                minProcessNumber = pNum;
-                chosenProcessNode = processNode;
-              }
-            }
-          }
-        }
-      }
-
-      if (!chosenProcessNode) continue;
-
-      const processOutgoing = findOutgoingEdges(chosenProcessNode.id);
-      const generatedPools: { poolId: string; yieldPercent: number }[] = [];
-
-      for (const outEdge of processOutgoing) {
-        if (
-          outEdge.sourceHandle === 'coproduct' ||
-          outEdge.sourceHandle === 'byproduct'
-        ) {
-          const targetRmNode = nodeMap.get(outEdge.target);
-          if (targetRmNode) {
-            const rmData = nodeDataMap.get(targetRmNode.id) || {};
-            const rmYieldPercent = Number(rmData['Yield Percent']) || 0;
-
-            if (rmYieldPercent > 0) {
-              const poolKey = targetRmNode.name?.trim() || targetRmNode.id;
-              if (!rmPools[poolKey]) {
-                rmPools[poolKey] = {
-                  id: poolKey,
-                  name: targetRmNode.name,
-                  yieldPercent: rmYieldPercent,
-                  type:
-                    outEdge.sourceHandle === 'coproduct'
-                      ? 'Co-Product'
-                      : 'By-Product',
-                  itemCodes: new Set(),
-                };
-              }
-
-              const rmOutgoing = findOutgoingEdges(targetRmNode.id);
-              for (const outEdge2 of rmOutgoing) {
-                const coItemNode = nodeMap.get(outEdge2.target);
-                if (coItemNode && isItemNode(coItemNode)) {
-                  const coData = nodeDataMap.get(coItemNode.id) || {};
-                  if (coData.Items && Array.isArray(coData.Items)) {
-                    for (const coItem of coData.Items) {
-                      rmPools[poolKey].itemCodes.add(coItem.erpItemCode);
-                      if (!itemToPoolsMap[coItem.erpItemCode])
-                        itemToPoolsMap[coItem.erpItemCode] = [];
-                      if (
-                        !itemToPoolsMap[coItem.erpItemCode].includes(poolKey)
-                      ) {
-                        itemToPoolsMap[coItem.erpItemCode].push(poolKey);
-                      }
-                    }
-                  }
-                }
-              }
-
-              if (!generatedPools.some((p) => p.poolId === poolKey)) {
-                generatedPools.push({
-                  poolId: poolKey,
-                  yieldPercent: rmYieldPercent,
-                });
-              }
-            }
-          }
-        }
-      }
-
-      if (data.Items && Array.isArray(data.Items)) {
-        for (const mainItem of data.Items) {
-          if (!mainToPoolMap[mainItem.erpItemCode]) {
-            mainToPoolMap[mainItem.erpItemCode] = [];
-          }
-          for (const gp of generatedPools) {
-            if (
-              !mainToPoolMap[mainItem.erpItemCode].some(
-                (p) => p.poolId === gp.poolId,
-              )
-            ) {
-              mainToPoolMap[mainItem.erpItemCode].push(gp);
-            }
-          }
-        }
-      }
-    }
-
-    // 1.6 Discover byproducts generated directly from Machine nodes (e.g. Toridas Machine TRD-01)
-    const machineNodes = nodes.filter((n: any) => isMachineNode(n));
-    for (const mNode of machineNodes) {
-      const outEdges = findOutgoingEdges(mNode.id).filter(
-        (e: any) =>
-          e.sourceHandle === 'byproduct' || e.sourceHandle === 'coproduct',
-      );
-      for (const oe of outEdges) {
-        const rmNode = nodeMap.get(oe.target);
-        if (rmNode) {
-          const rmData = nodeDataMap.get(rmNode.id) || {};
-          const rmYield = Number(rmData['Yield Percent']) || 0;
-          if (rmYield > 0) {
-            const poolKey = rmNode.name?.trim() || rmNode.id;
-            if (!rmPools[poolKey]) {
-              rmPools[poolKey] = {
-                id: poolKey,
-                name: rmNode.name,
-                yieldPercent: rmYield,
-                type:
-                  oe.sourceHandle === 'coproduct'
-                    ? 'Co-Product'
-                    : 'By-Product',
-                itemCodes: new Set(),
-              };
-            }
-            if (!machinePools.some((mp) => mp.poolId === poolKey)) {
-              machinePools.push({ poolId: poolKey, yieldPercent: rmYield });
-            }
-
-            const rmOut = findOutgoingEdges(rmNode.id);
-            for (const ro of rmOut) {
-              const itemNode = nodeMap.get(ro.target);
-              if (itemNode && isItemNode(itemNode)) {
-                const itemData = nodeDataMap.get(itemNode.id) || {};
-                if (itemData.Items && Array.isArray(itemData.Items)) {
-                  for (const item of itemData.Items) {
-                    rmPools[poolKey].itemCodes.add(item.erpItemCode);
-                    if (!itemToPoolsMap[item.erpItemCode])
-                      itemToPoolsMap[item.erpItemCode] = [];
-                    if (!itemToPoolsMap[item.erpItemCode].includes(poolKey)) {
-                      itemToPoolsMap[item.erpItemCode].push(poolKey);
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
+  // 1.5 Co-Product & By-Product shared pools: Flow Board defaults with the Product Spec changes
+  // of each main product (product_output_rules). One pool per RM co/by output; items linked to
+  // the RM share it. Machines without main products (Toridas in BIL) yield from the whole day.
+  const board = flowBoards.length > 0
+    ? pickFlowBoardForPart(flowBoards, partName) || flowBoards[0]
+    : null;
+  const outputRules: OutputRuleRow[] = board ? await loadOutputRules() : [];
+  const {
+    mainToPools: mainToPoolMap,
+    itemToPools: itemToPoolsMap,
+    machinePools,
+  } = buildPoolMaps(
+    resolveBoardOutputs(board?.nodes || [], board?.edges || [], outputRules),
+  );
 
   // dailyPoolSupply[dateStr][poolId] = available shared pool weight
   const dailyPoolSupply: Record<string, Record<string, number>> = {};

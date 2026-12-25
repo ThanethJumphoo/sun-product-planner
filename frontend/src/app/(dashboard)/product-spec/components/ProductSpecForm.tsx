@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { toast } from 'react-hot-toast';
 import api from '@/lib/api';
 import { Search, Plus, Trash2, Layers, Link2, Sparkles, AlertTriangle } from 'lucide-react';
+import { OutputRulesSection, OutputsState, toOutputsPayload, toOutputsState } from './OutputRulesSection';
 
 interface Item {
   erpItemCode: string;
@@ -43,6 +44,24 @@ export function ProductSpecForm({ partName }: { partName: string }) {
 
   // Form state
   const [spec, setSpec] = useState<ProductSpec | null>(null);
+  // Co-/By-products of the selected main product (Flow Board + Product Spec changes)
+  const [outputs, setOutputs] = useState<OutputsState | null>(null);
+  const [outputsLoading, setOutputsLoading] = useState(false);
+
+  const fetchOutputs = async (itemCode: string) => {
+    setOutputs(null);
+    if (partName === 'Item Unassigned') return;
+    setOutputsLoading(true);
+    try {
+      const res = await api.get(`/api/v1/product-spec/${itemCode}/outputs`, { params: { partName } });
+      setOutputs(toOutputsState(res.data));
+    } catch (err) {
+      console.error(err);
+      toast.error('โหลด Co/By-product ไม่สำเร็จ');
+    } finally {
+      setOutputsLoading(false);
+    }
+  };
 
   useEffect(() => {
     fetchItems();
@@ -111,6 +130,7 @@ export function ProductSpecForm({ partName }: { partName: string }) {
 
   const fetchSpec = async (item: Item) => {
     setSelectedItem(item);
+    fetchOutputs(item.erpItemCode);
     try {
       const res = await api.get(`/api/v1/product-spec/${item.erpItemCode}`);
       if (res.data) {
@@ -215,10 +235,23 @@ export function ProductSpecForm({ partName }: { partName: string }) {
 
     try {
       await api.put(`/api/v1/product-spec/${selectedItem.erpItemCode}`, spec);
-      toast.success('บันทึก Product Spec เรียบร้อยแล้ว');
     } catch (err) {
       toast.error('ไม่สามารถบันทึก Spec ได้');
+      return;
     }
+    if (spec.itemCategory === 'product' && outputs && outputs.groups.length > 0) {
+      try {
+        const res = await api.put(`/api/v1/product-spec/${selectedItem.erpItemCode}/outputs`, {
+          partName,
+          outputs: toOutputsPayload(outputs),
+        });
+        setOutputs(toOutputsState(res.data));
+      } catch (err: any) {
+        toast.error(`บันทึก Co/By-product ไม่สำเร็จ: ${err?.response?.data?.message || err?.message || ''}`);
+        return;
+      }
+    }
+    toast.success('บันทึก Product Spec เรียบร้อยแล้ว');
   };
 
   const handleAddRmRule = () => {
@@ -599,6 +632,14 @@ export function ProductSpecForm({ partName }: { partName: string }) {
                     </table>
                   </div>
                 </div>
+              )}
+
+              {spec.itemCategory === 'product' && partName !== 'Item Unassigned' && (
+                <OutputRulesSection
+                  state={outputs}
+                  loading={outputsLoading}
+                  onChange={setOutputs}
+                />
               )}
 
             </div>

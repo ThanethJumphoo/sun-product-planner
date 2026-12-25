@@ -77,7 +77,17 @@ export function calculateToridasCapacity(
   config: ToridasConfig = {},
   dateStr: string = ''
 ): ToridasDailyResult {
-  const cfg = { ...DEFAULT_TORIDAS_CONFIG, ...config };
+  // A setting that is not configured (undefined/null/not a number/<= 0) keeps its default.
+  // Spreading it as-is would overwrite the default with undefined and turn every result into NaN.
+  const cfg: typeof DEFAULT_TORIDAS_CONFIG = { ...DEFAULT_TORIDAS_CONFIG };
+  for (const [key, value] of Object.entries(config || {})) {
+    if (key === 'byProducts') {
+      if (Array.isArray(value)) cfg.byProducts = value;
+      continue;
+    }
+    const n = Number(value);
+    if (value !== null && value !== undefined && Number.isFinite(n) && n > 0) (cfg as any)[key] = n;
+  }
 
   const capPerLinePerShift = cfg.speedPerMachineHr * cfg.machinesPerLine * cfg.effectiveHoursPerShift; // 57,480 pcs
   const max1ShiftPcs = capPerLinePerShift * cfg.totalLines; // 172,440 pcs

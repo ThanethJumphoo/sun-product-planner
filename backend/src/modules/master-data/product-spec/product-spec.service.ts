@@ -1,5 +1,20 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import prisma from '../../../lib/prisma';
+import { pickFlowBoardForPart } from '../../mps/utils/flowBoardLookup';
+import {
+  activeOutputs,
+  loadOutputRules,
+  OutputRuleRow,
+  resolveBoardOutputs,
+} from './outputRules';
+
+/** % of one board RM co/by output of a Process/Machine, as edited on the Product Spec page. */
+export interface OutputRuleInput {
+  sourceNodeId: string;
+  rmNodeId: string;
+  /** null = Yield Percent of the board */
+  yieldPercent: number | null;
+}
 
 @Injectable()
 export class ProductSpecService {
@@ -160,5 +175,114 @@ export class ProductSpecService {
         rmSizesJson: serializedRmSizes
       }
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Co-/By-products of a main product (Flow Board defaults + Product Spec changes)
+  // ---------------------------------------------------------------------------
+
+  private async loadPartBoard(partName: string) {
+    if (!partName || partName === 'Item Unassigned') return null;
+    const boards = await prisma.flowBoard.findMany({
+      where: {
+        OR: [
+          { name: `Master Production Flow - ${partName}` },
+          { name: { contains: partName } },
+          { name: 'Master Production Flow' },
+        ],
+      },
+      include: { nodes: { include: { nodeType: true } }, edges: true },
+    });
+    return boards.length > 0 ? pickFlowBoardForPart(boards, partName) || boards[0] : null;
+  }
+
+  private async itemDescs(codes: string[]): Promise<Record<string, string>> {
+    const unique = Array.from(new Set(codes)).filter(Boolean);
+    const result: Record<string, string> = {};
+    for (let i = 0; i < unique.length; i += 1000) {
+      const rows = await prisma.erpItemMaster.findMany({
+        where: { erpItemCode: { in: unique.slice(i, i + 1000) } },
+        select: { erpItemCode: true, erpItemDesc: true },
+      });
+      for (const r of rows) result[r.erpItemCode] = r.erpItemDesc || '';
+    }
+    return result;
+  }
+
+  private toRuleRow(r: any): OutputRuleRow {
+    return {
+      mainItemCode: r.mainItemCode,
+      sourceNodeId: r.sourceNodeId,
+      rmNodeId: r.rmNodeId,
+      rmName: r.rmName,
+      outputType: r.outputType,
+      yieldPercent: r.yieldPercent,
+      itemCodesJson: r.itemCodesJson,
+      isRemoved: r.isRemoved,
+    };
+  }
+
+  /** Process/Machine groups of a main product with their co/by outputs (board + changes). */
+  async getItemOutputs(itemCode: string, partName: string) {
+    const board = await this.loadPartBoard(partName);
+    if (!board) return { boardName: null, groups: [], itemDescs: {} };
+    const rules = await prisma.productOutputRule.findMany({ where: { mainItemCode: itemCode } });
+    const resolved = resolveBoardOutputs(board.nodes, board.edges, rules.map((r) => this.toRuleRow(r)));
+    const groups = resolved.byMain[itemCode] || [];
+    const codes = groups.flatMap((g) => g.outputs.flatMap((o) => [...o.items, ...o.boardItems]));
+    return { boardName: board.name, groups, itemDescs: await this.itemDescs(codes) };
+  }
+
+  /**
+   * Saves the % of the co/by outputs of a main product. RM and items always follow the board;
+   * a % equal to the board is saved as "use the board".
+   */
+  async saveItemOutputs(itemCode: string, partName: string, outputs: OutputRuleInput[]) {
+    if (!Array.isArray(outputs)) throw new BadRequestException('outputs ต้องเป็น array');
+    const board = await this.loadPartBoard(partName);
+    if (!board) throw new BadRequestException(`ไม่พบ Flow Board ของ ${partName}`);
+    const groups = resolveBoardOutputs(board.nodes, board.edges).byMain[itemCode] || [];
+
+    const rows: OutputRuleRow[] = [];
+    for (const o of outputs) {
+      const bo = groups
+        .find((g) => g.sourceNodeId === o.sourceNodeId)
+        ?.outputs.find((x) => x.rmNodeId === o.rmNodeId);
+      if (!bo) throw new BadRequestException('ไม่พบ RM นี้ใน Flow Board ของสินค้านี้ (บอร์ดอาจถูกแก้ไข กรุณาโหลดหน้าใหม่)');
+      const raw: any = o.yieldPercent;
+      const y = raw === null || raw === undefined || raw === '' ? null : Number(raw);
+      if (y === null || y === bo.boardYield) continue;
+      if (!Number.isFinite(y) || y < 0 || y > 100) {
+        throw new BadRequestException(`% Yield ของ ${bo.rmName} ต้องอยู่ระหว่าง 0-100`);
+      }
+      rows.push({
+        mainItemCode: itemCode, sourceNodeId: o.sourceNodeId, rmNodeId: bo.rmNodeId, rmName: bo.rmName,
+        outputType: bo.outputType, yieldPercent: y, itemCodesJson: null, isRemoved: false,
+      });
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.productOutputRule.deleteMany({ where: { mainItemCode: itemCode } });
+      if (rows.length > 0) await tx.productOutputRule.createMany({ data: rows });
+    });
+    return this.getItemOutputs(itemCode, partName);
+  }
+
+  /** What each main product of the part yields (for Generated Outputs on MPS / DPS). */
+  async getPartOutputs(partName: string) {
+    const board = await this.loadPartBoard(partName);
+    if (!board) return { byMain: {}, itemDescs: {} };
+    const resolved = resolveBoardOutputs(board.nodes, board.edges, await loadOutputRules());
+    const byMain: Record<string, Array<{ rmName: string; outputType: string; poolKey: string; yieldPercent: number; items: string[] }>> = {};
+    const codes: string[] = [];
+    for (const [code, groups] of Object.entries(resolved.byMain)) {
+      const outs = activeOutputs(groups);
+      if (outs.length === 0) continue;
+      byMain[code] = outs.map((o) => ({
+        rmName: o.rmName, outputType: o.outputType, poolKey: o.poolKey, yieldPercent: o.yieldPercent, items: o.items,
+      }));
+      outs.forEach((o) => codes.push(...o.items));
+    }
+    return { byMain, itemDescs: await this.itemDescs(codes) };
   }
 }

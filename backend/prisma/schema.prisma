@@ -599,6 +599,31 @@ model ProductSpec {
   @@map("product_specs")
 }
 
+/// Co-/By-product settings of a main product (Product Spec). Only what differs from the Flow
+/// Board is stored: no row = use the board. A row is one RM co/by output of one Process/Machine.
+model ProductOutputRule {
+  id            Int      @id @default(autoincrement())
+  mainItemCode  String   @map("main_item_code") @db.NVarChar(50)
+  /// Flow Board node (Process or Machine) the main product is made on
+  sourceNodeId  String   @map("source_node_id") @db.NVarChar(100)
+  /// RM co/by node of the board; null = RM added in Product Spec (not on the board)
+  rmNodeId      String?  @map("rm_node_id") @db.NVarChar(100)
+  rmName        String   @map("rm_name") @db.NVarChar(100)
+  /// coproduct | byproduct
+  outputType    String   @map("output_type") @db.NVarChar(20)
+  /// null = Yield Percent of the board RM node
+  yieldPercent  Float?   @map("yield_percent")
+  /// JSON array of item codes; null = items linked to the board RM node
+  itemCodesJson String?  @map("item_codes_json") @db.NVarChar(Max)
+  /// The board RM output is not produced by this main product
+  isRemoved     Boolean  @default(false) @map("is_removed")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([mainItemCode])
+  @@map("product_output_rules")
+}
+
 model FlowNode {
   id         String       @id @db.NVarChar(100)
   boardId    Int          @map("board_id")

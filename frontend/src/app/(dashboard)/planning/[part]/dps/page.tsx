@@ -617,7 +617,7 @@ export default function DPSPage() {
       if (shortages.length > 0) {
         const totalShort = shortages.reduce((sum: number, s: any) => sum + Number(s.shortQty || 0), 0);
         toast(
-          `จัดสรรแล้ว แต่ RM/เวลา I-Cut ไม่พอ ${shortages.length} รายการ (ขาดรวม ${totalShort.toLocaleString(undefined, { maximumFractionDigits: 2 })} kg) — ดูยอดคงเหลือในตาราง Production Demands`,
+          `จัดสรรแล้ว แต่ RM/เวลา I-Cut/Co-By product ไม่พอ ${shortages.length} รายการ (ขาดรวม ${totalShort.toLocaleString(undefined, { maximumFractionDigits: 2 })} kg) — ดูยอดคงเหลือในตาราง Production Demands`,
           { icon: '⚠️', duration: 6000 },
         );
       } else {
